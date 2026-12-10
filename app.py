@@ -4,6 +4,7 @@ import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 import feedparser
+from curl_cffi import requests as curl_requests
 import urllib.parse
 import re
 import datetime
@@ -11,7 +12,7 @@ import uuid
 
 st.set_page_config(page_title="NEPSE Stock Informer & Quant Screener", page_icon="📈", layout="wide")
 
-# ---------- 1. LOGIN SYSTEM ----------
+# ---------- LOGIN ----------
 def check_password():
     try:
         correct_user = st.secrets["auth"]["username"]
@@ -46,33 +47,72 @@ def check_password():
 if not check_password():
     st.stop()
 
-# ---------- 2. NEPSE STOCK LIST ----------
-# Add/remove stocks here. Symbol must be NEPSE symbol.
+# ---------- STOCK LIST ----------
 STOCKS = {
     "NABIL": "Nabil Bank", "SCB": "Standard Chartered Bank Nepal", "NICA": "NIC Asia Bank",
     "SANIMA": "Sanima Bank", "KBL": "Kumari Bank", "GBBL": "Global IME Bank", "NMB": "NMB Bank",
-    "EBL": "Everest Bank", "SBI": "Nepal SBI Bank", "PRVU": "Prabhu Bank", "CZBIL": "Citizen Bank",
-    "MLBL": "Machhapuchhre Bank", "HIDCL": "Hydroelectricity Investment Co.", "NIFRA": "Nepal Infrastructure Bank",
+    "EBL": "Everest Bank", "SBI": "Nepal SBI Bank", "PRVU": "Prabhu Bank", "CZBIL": "Citizens Bank",
+    "MLBL": "Machhapuchhre Bank", "NBL": "Nepal Bank", "ADBL": "Agricultural Development Bank",
+    "HIDCL": "Hydroelectricity Investment Co.", "NIFRA": "Nepal Infrastructure Bank",
     "UPPER": "Upper Tamakoshi Hydropower", "CHCL": "Chilime Hydropower", "RADHI": "Radhi Bidyut",
     "API": "API Power", "NHPC": "National Hydro Power", "AHPC": "Arun Valley Hydropower",
-    "HPPL": "Himalayan Power Partner", "NTC": "Nepal Telecom", "HDL": "Himalayan Distillery",
-    "UNL": "Unilever Nepal", "OHL": "Oriental Hotels", "LICN": "Life Insurance Corporation Nepal",
-    "NLIC": "Nepal Life Insurance", "BNL": "Bank of Nepal", "SHL": "Sunrise??",
+    "HPPL": "Himalayan Power Partner", "MEN": "Mountain Energy Nepal", "NTC": "Nepal Telecom",
+    "HDL": "Himalayan Distillery", "UNL": "Unilever Nepal", "OHL": "Oriental Hotels",
+    "LICN": "Life Insurance Corporation Nepal", "NLIC": "Nepal Life Insurance",
 }
 
-# ---------- 3. DATA & INDICATOR FUNCTIONS ----------
+# ---------- DATA FETCH - NEW MODIFIED FUNCTION ----------
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_data(ticker_ns, period):
-    try:
-        df = yf.download(ticker_ns, period=period, progress=False, auto_adjust=True)
-        if df.empty:
-            return pd.DataFrame()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        return df.dropna()
-    except Exception:
-        return pd.DataFrame()
+    base = ticker_ns.replace(".NS", "").replace(".NE", "")
+    candidates = [f"{base}.NS", f"{base}.NE", base]
 
+    # Method 1: Direct Yahoo Chart API with browser impersonation
+    for cand in candidates:
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{cand}?range={period}&interval=1d&includePrePost=false"
+            r = curl_requests.get(url, impersonate="chrome124", timeout=20)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            result = data.get("chart", {}).get("result", [None])[0]
+            if not result:
+                continue
+            ts = result.get("timestamp", [])
+            q = result["indicators"]["quote"][0]
+            df = pd.DataFrame({
+                "Open": q.get("open", []),
+                "High": q.get("high", []),
+                "Low": q.get("low", []),
+                "Close": q.get("close", []),
+                "Volume": q.get("volume", []),
+            }, index=pd.to_datetime(ts, unit="s"))
+            for col in ["Open", "High", "Low", "Close", "Volume"]:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df = df.dropna(subset=["Open", "High", "Low", "Close"])
+            df["Volume"] = df["Volume"].fillna(0)
+            if not df.empty:
+                return df
+        except Exception:
+            continue
+
+    # Method 2: yfinance fallback
+    try:
+        session = curl_requests.Session(impersonate="chrome124")
+        for cand in candidates:
+            try:
+                df = yf.Ticker(cand, session=session).history(period=period, auto_adjust=True)
+                if not df.empty:
+                    if isinstance(df.columns, pd.MultiIndex):
+                        df.columns = df.columns.get_level_values(0)
+                    return df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return pd.DataFrame()
+
+# ---------- INDICATORS ----------
 def add_indicators(df):
     df = df.copy()
     close = df['Close']
@@ -81,13 +121,14 @@ def add_indicators(df):
     delta = close.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
-    rs = gain.rolling(14).mean() / loss.rolling(14).mean()
+    rs = gain.rolling(14).mean() / loss.rolling(14).mean().replace(0, np.nan)
     df['RSI'] = 100 - (100 / (1 + rs))
     df['MACD'] = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
     df['MACD_Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
     ma20 = close.rolling(20).mean()
-    df['BB_Upper'] = ma20 + 2 * close.rolling(20).std()
-    df['BB_Lower'] = ma20 - 2 * close.rolling(20).std()
+    std20 = close.rolling(20).std()
+    df['BB_Upper'] = ma20 + 2 * std20
+    df['BB_Lower'] = ma20 - 2 * std20
     df['Daily_Return'] = close.pct_change()
     df['Volatility'] = df['Daily_Return'].rolling(30).std() * np.sqrt(252) * 100
     df['Avg_Volume_20'] = df['Volume'].rolling(20).mean()
@@ -116,14 +157,14 @@ def quant_analysis(df):
         score -= 15; signals.append("❌ EMA20 below EMA50 - Medium-term downtrend")
 
     if float(last['MACD']) > float(last['MACD_Signal']):
-        score += 10; signals.append("✅ MACD above Signal line - Bullish momentum")
+        score += 10; signals.append("✅ MACD above Signal - Bullish momentum")
     else:
-        score -= 10; signals.append("❌ MACD below Signal line - Bearish momentum")
+        score -= 10; signals.append("❌ MACD below Signal - Bearish momentum")
 
     if 40 <= rsi <= 65:
         score += 5; signals.append(f"✅ RSI {rsi:.1f} - Healthy momentum zone")
     elif rsi > 70:
-        score -= 10; signals.append(f"⚠️ RSI {rsi:.1f} - Overbought, high risk zone")
+        score -= 10; signals.append(f"⚠️ RSI {rsi:.1f} - Overbought, high risk")
     elif rsi < 30:
         score += 5; signals.append(f"⚠️ RSI {rsi:.1f} - Oversold, possible bounce (high risk)")
 
@@ -137,7 +178,7 @@ def quant_analysis(df):
         mom30 = 0
 
     vol = float(last['Volatility']) if pd.notna(last['Volatility']) else 0
-    if vol > 0 and vol < 25:
+    if 0 < vol < 25:
         score += 5; signals.append(f"✅ Volatility {vol:.1f}% - Relatively stable")
     elif vol > 40:
         score -= 10; signals.append(f"⚠️ Volatility {vol:.1f}% - Very high risk")
@@ -153,7 +194,7 @@ def quant_analysis(df):
     else: rating = "Negative Risk (Quant)"
     return score, signals, rating, rsi, vol, mom30
 
-# ---------- 4. NEWS & SENTIMENT ----------
+# ---------- NEWS ----------
 POS_WORDS = {"profit","growth","increase","increased","dividend","record","approval","approved","rise","rising","gain","positive","strong","expansion","revenue","bonus","merger","acquisition","upgrade","outperform","surge","jump","higher"}
 NEG_WORDS = {"loss","decline","decrease","decreased","fall","falling","drop","negative","fraud","penalty","fine","warning","risk","default","provision","weak","poor","downturn","investigation","scam","delay","lower","halted"}
 
@@ -190,7 +231,7 @@ def run_monte_carlo(last_price, returns, days, simulations, sentiment_adj):
     paths = np.hstack([np.full((simulations, 1), last_price), paths])
     return paths
 
-# ---------- 5. SIDEBAR ----------
+# ---------- SIDEBAR ----------
 st.sidebar.title("📈 NEPSE Stock Informer")
 symbol_input = st.sidebar.selectbox("Select NEPSE Stock", list(STOCKS.keys()))
 custom_symbol = st.sidebar.text_input("Or type your own symbol (e.g. UPPER)", "")
@@ -203,11 +244,11 @@ if st.sidebar.button("🔄 Refresh Live Data"):
     st.cache_data.clear()
     st.rerun()
 
-st.sidebar.info("Data fetches when you open/refresh. For 10-year analysis choose 5y or max in period.")
+st.sidebar.info("Data fetches when you open/refresh. Choose 5y / max for long analysis.")
 
 df_raw = fetch_data(ticker_ns, period)
 if df_raw.empty:
-    st.error(f"No data found for {ticker_ns}. Check symbol spelling. Yahoo symbol should be like UPPER.NS")
+    st.error(f"No data found for {ticker_ns}. Try UPPER first, period 1y. Check symbol spelling.")
     st.stop()
 
 df = add_indicators(df_raw)
@@ -218,7 +259,7 @@ day_change_pct = ((last_price - prev_price) / prev_price) * 100 if prev_price el
 st.title(f"🇳🇵 NEPSE Stock Informer - {selected_symbol}")
 st.write(f"{company_name} | Ticker: `{ticker_ns}` | Trend: **{simple_trend(df)}**")
 
-# ---------- 6. TABS ----------
+# ---------- TABS ----------
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Live Dashboard", "📰 News & Sentiment", "🚨 Unusual Movement",
     "🎲 Monte Carlo 5000x30D", "🤖 Quant Screener", "📝 My Notes"
@@ -231,7 +272,6 @@ with tab1:
     c3.metric("Period High", f"{float(df['High'].max()):.2f}")
     c4.metric("Period Low", f"{float(df['Low'].min()):.2f}")
     c5.metric("RSI (14)", f"{float(df['RSI'].iloc[-1]):.1f}" if pd.notna(df['RSI'].iloc[-1]) else "NA")
-
     fig = go.Figure()
     fig.add_trace(go.Candlestick(x=df.index, open=df['Open'], high=df['High'], low=df['Low'], close=df['Close'], name='Price'))
     fig.add_trace(go.Scatter(x=df.index, y=df['EMA20'], mode='lines', name='EMA 20', line=dict(color='orange')))
@@ -318,8 +358,8 @@ with tab4:
         prob_up = (final_prices > last_price).mean() * 100
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Current Price", f"{last_price:.2f}")
-        m2.metric("Median (Day 30)", f"{np.median(final_prices):.2f}")
-        m3.metric("Mean (Day 30)", f"{np.mean(final_prices):.2f}")
+        m2.metric("Median (End)", f"{np.median(final_prices):.2f}")
+        m3.metric("Mean (End)", f"{np.mean(final_prices):.2f}")
         m4.metric("Probability Up", f"{prob_up:.1f}%")
         m5.metric("5th %ile (Downside)", f"{np.percentile(final_prices,5):.2f}")
         fig2 = go.Figure()
@@ -332,10 +372,10 @@ with tab4:
         fig2.add_trace(go.Scatter(y=np.percentile(paths,5,axis=0), mode='lines', name='5th %ile', line=dict(color='orange', dash='dash')))
         fig2.update_layout(height=500, title=f"{simulations} Simulated Paths - {days} Days Forecast for {selected_symbol}")
         st.plotly_chart(fig2, use_container_width=True)
-        st.info(f"Interpretation: In {simulations} simulations, price ended higher in {prob_up:.1f}% cases. 95% upside case: {np.percentile(final_prices,95):.2f}, downside case: {np.percentile(final_prices,5):.2f}. This is a statistical simulation based on past volatility, NOT a guarantee.")
+        st.info(f"In {simulations} simulations, price ended higher in {prob_up:.1f}% cases. This is statistical, NOT a guarantee.")
 
 with tab5:
-    st.subheader("🤖 Quant Trader Screener (10-Year Experience Logic)")
+    st.subheader("🤖 Quant Trader Screener")
     score, signals, rating, rsi_v, vol_v, mom_v = quant_analysis(df)
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Quant Score (0-100)", score)
@@ -344,7 +384,7 @@ with tab5:
     c4.metric("Volatility %", f"{vol_v:.1f}")
     for s in signals: st.write(s)
     st.markdown("---")
-    st.subheader("🏆 Quant Screener - Top Stocks")
+    st.subheader("🏆 Top Stocks by Quant Score")
     if st.button("Run Quant Screener for All Stocks"):
         rows = []
         progress = st.progress(0)
@@ -367,7 +407,7 @@ with tab6:
     categories = ["Trade Journal", "Research Notes", "Watchlist Notes", "Reminders"]
     if "notes" not in st.session_state:
         st.session_state.notes = {cat: [] for cat in categories}
-        st.session_state.notes["Trade Journal"].append({"id": str(uuid.uuid4())[:8], "title": "Welcome", "stock": selected_symbol, "date": str(datetime.date.today()), "text": "Add your buy/sell reason here. Download CSV regularly to backup - free Streamlit loses data when app restarts."})
+        st.session_state.notes["Trade Journal"].append({"id": str(uuid.uuid4())[:8], "title": "Welcome", "stock": selected_symbol, "date": str(datetime.date.today()), "text": "Add your buy/sell reason here. Download CSV regularly to backup."})
     colA, colB = st.columns([1, 2])
     with colA:
         with st.form("add_note", clear_on_submit=True):
@@ -401,4 +441,4 @@ with tab6:
         csv_data = pd.DataFrame(flat).to_csv(index=False).encode('utf-8')
         st.download_button("⬇️ Download All Notes as CSV (Backup)", data=csv_data, file_name="nepse_my_notes.csv", mime="text/csv")
 
-st.caption("Disclaimer: For education and research only. NEPSE data via Yahoo Finance (.NS) may be delayed. Monte Carlo and Quant scores are statistical tools, not investment advice.")
+st.caption("Disclaimer: For education and research only. NEPSE data via Yahoo may be delayed. Monte Carlo and Quant scores are statistical tools, not investment advice.")
