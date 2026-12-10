@@ -13,9 +13,29 @@ import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="NEPSE Stock Informer & Quant Research",
+    page_title="NEPSE Quant Fund & Live Market Terminal",
     page_icon="🇳🇵",
     layout="wide",
+)
+
+# Subtle cohesive styling for sliders, cards, and badges
+st.markdown(
+    """
+    <style>
+    /* Harmonize slider accent and metric cards */
+    div[data-baseweb="slider"] div[role="slider"] {
+        background-color: #10b981 !important;
+        border-color: #10b981 !important;
+    }
+    div[data-testid="stMetric"] {
+        background: rgba(30, 41, 59, 0.35);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        padding: 10px 14px;
+        border-radius: 10px;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 # ---------- 1. LOGIN SYSTEM ----------
@@ -43,13 +63,13 @@ def check_password() -> bool:
             st.session_state["password_correct"] = False
 
     if "password_correct" not in st.session_state:
-        st.subheader("🔒 NEPSE Trader Portal Login")
+        st.subheader("🔒 NEPSE Quant Fund Portal Login")
         st.text_input("Username", key="username")
         st.text_input("Password", type="password", key="password")
         st.button("Login", on_click=password_entered)
         return False
     elif not st.session_state["password_correct"]:
-        st.subheader("🔒 NEPSE Trader Portal Login")
+        st.subheader("🔒 NEPSE Quant Fund Portal Login")
         st.text_input("Username", key="username")
         st.text_input("Password", type="password", key="password")
         st.button("Login", on_click=password_entered)
@@ -115,18 +135,12 @@ def _to_float(val, default=np.nan):
         return default
 
 
-def _get_nepse_client():
+def _call_nepse(method_name, *args):
     from nepse import Nepse
 
     client = Nepse()
     client.setTLSVerification(False)
-    return client
-
-
-def _call_nepse(method_name, *args):
-    client = _get_nepse_client()
-    fn = getattr(client, method_name)
-    return fn(*args)
+    return getattr(client, method_name)(*args)
 
 
 def _pick_key(row_dict, candidates, default=None):
@@ -219,7 +233,6 @@ def fetch_live_market():
     """Fetch live NEPSE market via NepseUnofficialApi first, then Merolagani fallback."""
     index_info = {"index": None, "change": None, "pct_change": None, "status": "Unknown"}
 
-    # 1) Try NepseUnofficialApi (official nepalstock.com endpoints)
     try:
         raw_live = _call_nepse("getLiveMarket")
         if isinstance(raw_live, dict) and "content" in raw_live:
@@ -252,7 +265,6 @@ def fetch_live_market():
     except Exception:
         pass
 
-    # 2) Fallback: Merolagani LatestMarket
     try:
         r = requests.get("https://merolagani.com/LatestMarket.aspx", headers=HEADERS, timeout=20)
         if r.status_code == 200:
@@ -270,7 +282,7 @@ def fetch_live_market():
 
 
 def _normalize_history_df(df_in):
-    """Standardize any OHLCV history DataFrame to DatetimeIndex + Open, High, Low, Close, Volume."""
+    """Standardize any OHLCV history DataFrame to tz-naive DatetimeIndex + Open, High, Low, Close, Volume."""
     if df_in is None or df_in.empty:
         return pd.DataFrame()
     df = df_in.copy()
@@ -322,8 +334,6 @@ def _normalize_history_df(df_in):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def fetch_nepse_history(symbol):
-    """Try NepseUnofficialApi historical endpoint, then Merolagani fallback."""
-    # 1) NepseUnofficialApi
     try:
         hist = _call_nepse("getCompanyPriceVolumeHistory", symbol)
         if isinstance(hist, dict) and "content" in hist:
@@ -335,7 +345,6 @@ def fetch_nepse_history(symbol):
     except Exception:
         pass
 
-    # 2) Merolagani CompanyDetail fallback (note: Merolagani often renders history via JS)
     try:
         r = requests.get(f"https://merolagani.com/CompanyDetail.aspx?symbol={symbol}", headers=HEADERS, timeout=20)
         if r.status_code == 200:
@@ -352,10 +361,7 @@ def fetch_nepse_history(symbol):
 
 def parse_uploaded_history(uploaded_file):
     name = uploaded_file.name.lower()
-    if name.endswith((".xlsx", ".xls")):
-        raw = pd.read_excel(uploaded_file)
-    else:
-        raw = pd.read_csv(uploaded_file)
+    raw = pd.read_excel(uploaded_file) if name.endswith((".xlsx", ".xls")) else pd.read_csv(uploaded_file)
     return _normalize_history_df(raw), raw
 
 
@@ -379,7 +385,7 @@ def demo_history(symbol, days=260):
     return df
 
 
-# ---------- 4. INDICATORS, VAR, QUANT & MARKET MOOD ----------
+# ---------- 4. INDICATORS, RISK (VAR / SORTINO / SHARPE) & UNUSUAL MOVES ----------
 def add_indicators(df):
     df = df.copy()
     close = df["Close"]
@@ -401,8 +407,20 @@ def add_indicators(df):
     df["BB_Upper"] = ma20 + 2 * std20
     df["BB_Lower"] = ma20 - 2 * std20
 
+    # True Range / ATR (14) for Fund Manager stop-loss sizing
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            df["High"] - df["Low"],
+            (df["High"] - prev_close).abs(),
+            (df["Low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    df["ATR14"] = tr.rolling(14).mean()
+
     df["Daily_Return"] = close.pct_change()
-    df["Log_Return"] = np.log(close / close.shift(1))
+    df["Log_Return"] = np.log(close / prev_close)
     df["Volatility"] = df["Daily_Return"].rolling(30).std() * np.sqrt(252) * 100
     df["Avg_Volume_20"] = df["Volume"].rolling(20).mean()
     df["Cum_Peak"] = close.cummax()
@@ -435,10 +453,10 @@ def compute_var_metrics(df, portfolio_value=100000.0):
             "var95_30d_npr": 0.0,
             "ann_vol_pct": 0.0,
             "sharpe": 0.0,
+            "sortino": 0.0,
             "max_dd_pct": 0.0,
         }
 
-    # Losses expressed as positive magnitudes for intuitive VaR reporting
     q05 = float(np.percentile(rets, 5))
     q01 = float(np.percentile(rets, 1))
     var95_1d = max(0.0, -q05)
@@ -454,8 +472,13 @@ def compute_var_metrics(df, portfolio_value=100000.0):
 
     ann_vol = sigma * np.sqrt(252)
     ann_ret = mu * 252
-    rf = 0.05  # 5% annual reference rate
+    rf = 0.05
     sharpe = (ann_ret - rf) / ann_vol if ann_vol > 0 else 0.0
+
+    downside = rets[rets < 0]
+    downside_vol = float(downside.std()) * np.sqrt(252) if len(downside) > 2 else ann_vol
+    sortino = (ann_ret - rf) / downside_vol if downside_vol > 0 else 0.0
+
     max_dd = float(df["Drawdown_Pct"].min()) if "Drawdown_Pct" in df.columns else 0.0
 
     return {
@@ -469,6 +492,7 @@ def compute_var_metrics(df, portfolio_value=100000.0):
         "var95_30d_npr": portfolio_value * min(1.0, var95_30d),
         "ann_vol_pct": ann_vol * 100.0,
         "sharpe": sharpe,
+        "sortino": sortino,
         "max_dd_pct": max_dd,
     }
 
@@ -507,7 +531,143 @@ def detect_unusual_movements(live_df, pct_thresh=3.0, vol_mult=2.0):
     return out
 
 
-# ---------- 5. NEWS & SENTIMENT ----------
+# ---------- 5. VOLATILITY-SCALED BLOCK BOOTSTRAP (ZERO DRIFT) + STRESS SCENARIOS ----------
+STRESS_SCENARIOS = {
+    "Baseline (Vol-Scaled Zero Drift)": {
+        "vol_mult": 1.0,
+        "day1_shock_pct": 0.0,
+        "tail_filter": None,
+        "description": "Zero-drift volatility-scaled block bootstrap calibrated to current EWMA volatility.",
+    },
+    "Liquidity Freeze / High Volatility (2.0x Vol)": {
+        "vol_mult": 2.0,
+        "day1_shock_pct": 0.0,
+        "tail_filter": None,
+        "description": "Doubles current volatility regime (2.0x) while keeping zero drift.",
+    },
+    "NEPSE Market Crash Stress (-5% Shock + 1.75x Vol)": {
+        "vol_mult": 1.75,
+        "day1_shock_pct": -5.0,
+        "tail_filter": "bear",
+        "description": "Day-1 -5% gap shock followed by 1.75x volatility sampling from adverse return blocks.",
+    },
+    "Circuit-Down Tail Stress (-10% Circuit + 1.5x Vol)": {
+        "vol_mult": 1.5,
+        "day1_shock_pct": -10.0,
+        "tail_filter": None,
+        "description": "Immediate -10% NEPSE lower-circuit shock followed by 1.5x vol block bootstrap.",
+    },
+    "Bullish Catalyst Stress (+5% Breakout + 1.5x Vol)": {
+        "vol_mult": 1.5,
+        "day1_shock_pct": 5.0,
+        "tail_filter": "bull",
+        "description": "Day-1 +5% upside catalyst followed by 1.5x vol sampling from positive return blocks.",
+    },
+}
+
+
+def run_vol_scaled_block_bootstrap(
+    last_price,
+    log_returns,
+    days=30,
+    simulations=5000,
+    block_size=5,
+    vol_mult=1.0,
+    day1_shock_pct=0.0,
+    tail_filter=None,
+    fixed_seed=False,
+):
+    """
+    Volatility-scaled Moving Block Bootstrap with strict zero drift.
+    1) De-mean historical log returns -> zero drift.
+    2) Estimate EWMA volatility sigma_t and standardize residuals z_t = r_t / sigma_t.
+    3) Rescale residuals to current volatility regime: r_hat_t = z_t * sigma_now * vol_mult, re-centered to zero mean.
+    4) Sample contiguous blocks of length `block_size` to preserve volatility clustering and fat tails.
+    5) Optionally apply a Day-1 stress shock (`day1_shock_pct`) or tail-block filter.
+    """
+    rets = log_returns.dropna()
+    rng = np.random.default_rng(42 if fixed_seed else None)
+
+    if len(rets) < 10:
+        sigma_now = 0.02 * vol_mult
+        sampled = rng.normal(0.0, sigma_now, size=(simulations, days))
+        sampled = sampled - sampled.mean()
+    else:
+        centered = rets - float(rets.mean())
+        ewma_vol = centered.ewm(span=20, min_periods=5).std()
+        fallback_vol = max(float(centered.std()), 1e-4)
+        ewma_vol = ewma_vol.bfill().fillna(fallback_vol).clip(lower=1e-4)
+        sigma_now = float(ewma_vol.iloc[-1])
+
+        scaled = (centered / ewma_vol) * sigma_now * vol_mult
+        # Enforce strict zero drift on the rescaled return pool
+        scaled = (scaled - float(scaled.mean())).to_numpy(dtype=float)
+
+        b_len = max(1, min(int(block_size), len(scaled) // 2))
+        num_blocks = len(scaled) - b_len + 1
+        offsets = np.arange(b_len)
+        all_blocks = scaled[np.arange(num_blocks)[:, None] + offsets[None, :]]  # (num_blocks, b_len)
+
+        # Optional stress tail filter while preserving zero-drift/stress interpretation
+        if tail_filter == "bear" and num_blocks >= 10:
+            block_sums = all_blocks.sum(axis=1)
+            cutoff = np.percentile(block_sums, 50)
+            pool = all_blocks[block_sums <= cutoff]
+        elif tail_filter == "bull" and num_blocks >= 10:
+            block_sums = all_blocks.sum(axis=1)
+            cutoff = np.percentile(block_sums, 50)
+            pool = all_blocks[block_sums >= cutoff]
+        else:
+            pool = all_blocks
+
+        n_needed_blocks = int(np.ceil(days / b_len))
+        chosen_idx = rng.integers(0, len(pool), size=(simulations, n_needed_blocks))
+        sampled = pool[chosen_idx].reshape(simulations, n_needed_blocks * b_len)[:, :days]
+
+        if tail_filter is None:
+            # Re-center across paths so ensemble drift remains strictly zero
+            sampled = sampled - float(sampled.mean())
+
+    if day1_shock_pct != 0.0:
+        shock_log = float(np.log(max(0.05, 1.0 + day1_shock_pct / 100.0)))
+        sampled[:, 0] = shock_log
+
+    paths = last_price * np.exp(np.cumsum(sampled, axis=1))
+    paths = np.hstack([np.full((simulations, 1), last_price), paths])
+    return paths
+
+
+def summarize_bootstrap_scenarios(last_price, log_returns, days, simulations, block_size, fixed_seed):
+    rows = []
+    for name, cfg in STRESS_SCENARIOS.items():
+        paths = run_vol_scaled_block_bootstrap(
+            last_price,
+            log_returns,
+            days=days,
+            simulations=simulations,
+            block_size=block_size,
+            vol_mult=cfg["vol_mult"],
+            day1_shock_pct=cfg["day1_shock_pct"],
+            tail_filter=cfg["tail_filter"],
+            fixed_seed=fixed_seed,
+        )
+        end_p = paths[:, -1]
+        p_up = float((end_p > last_price).mean() * 100.0)
+        rows.append(
+            {
+                "Scenario": name,
+                "Prob Up %": round(p_up, 1),
+                "Prob Down %": round(100.0 - p_up, 1),
+                "Median Day-N": round(float(np.median(end_p)), 2),
+                "95th %ile (Bull)": round(float(np.percentile(end_p, 95)), 2),
+                "5th %ile (95% Tail)": round(float(np.percentile(end_p, 5)), 2),
+                "1st %ile (Extreme Tail)": round(float(np.percentile(end_p, 1)), 2),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+# ---------- 6. NEWS, MARKET MOOD & QUANT FUND MANAGER ----------
 POS_WORDS = {
     "profit", "growth", "increase", "increased", "dividend", "bonus", "record",
     "approval", "approved", "rise", "rising", "gain", "positive", "strong",
@@ -585,22 +745,20 @@ def compute_market_mood(live_df, index_info, market_news):
     if idx_pct is not None and pd.notna(idx_pct):
         idx_score = max(0.0, min(100.0, 50.0 + idx_pct * 10.0))
 
-    news_avg = 0.0
-    if market_news:
-        news_avg = sum(n["score"] for n in market_news) / len(market_news)
+    news_avg = sum(n["score"] for n in market_news) / len(market_news) if market_news else 0.0
     news_score = max(0.0, min(100.0, 50.0 + news_avg * 50.0))
 
     mood_score = 0.50 * breadth_score + 0.25 * idx_score + 0.25 * news_score
     if mood_score >= 68:
-        mood_label = "Bullish / Risk-On 🟢"
+        mood_label = "Risk-On / Bullish 🟢"
     elif mood_score >= 55:
-        mood_label = "Moderately Bullish 🟢"
+        mood_label = "Constructive / Mild Bullish 🟢"
     elif mood_score >= 45:
-        mood_label = "Neutral / Balanced 🟡"
+        mood_label = "Neutral / Selective 🟡"
     elif mood_score >= 32:
-        mood_label = "Cautious / Weak 🔴"
+        mood_label = "Defensive / Weak 🔴"
     else:
-        mood_label = "Bearish / Fear 🔴"
+        mood_label = "Risk-Off / Bearish 🔴"
 
     return {
         "score": round(mood_score, 1),
@@ -613,122 +771,160 @@ def compute_market_mood(live_df, index_info, market_news):
     }
 
 
-def quant_research_decision(df, mood_info, stock_news_score, var_metrics):
-    signals = []
-    tech_score = 50.0
+def quant_fund_manager_memo(df, mood_info, stock_news_score, var_metrics, boot_paths, portfolio_npr):
+    """
+    Institutional Quantitative Fund Manager decision engine combining:
+    - Trend & Momentum alpha factors
+    - Tail risk (Historical VaR, CVaR, Volatility-Scaled Block Bootstrap downside)
+    - Risk-adjusted quality (Sharpe, Sortino, Drawdown)
+    - NEPSE Market Mood & News Sentiment
+    Outputs: PURCHASE / HOLD / SALE decision, conviction, position sizing, stop-loss & target.
+    """
     last = df.iloc[-1]
     close = float(last["Close"])
     rsi = float(last["RSI"]) if pd.notna(last["RSI"]) else 50.0
+    atr = float(last["ATR14"]) if pd.notna(last["ATR14"]) else close * 0.025
 
+    # 1. Trend & Momentum Alpha Score (0-100)
+    alpha_score = 50.0
+    rationale = []
     if float(last["EMA20"]) > float(last["EMA50"]):
-        tech_score += 14
-        signals.append("✅ EMA20 above EMA50 — Medium-term uptrend")
+        alpha_score += 14
+        rationale.append("✅ **Trend Structure:** EMA20 > EMA50 confirms primary medium-term uptrend.")
     else:
-        tech_score -= 14
-        signals.append("❌ EMA20 below EMA50 — Medium-term downtrend")
+        alpha_score -= 14
+        rationale.append("❌ **Trend Structure:** EMA20 < EMA50 indicates primary downtrend pressure.")
 
     if close > float(last["EMA20"]):
-        tech_score += 6
-        signals.append("✅ Price trading above EMA20 support")
+        alpha_score += 7
+        rationale.append("✅ **Price Action:** Spot price holding above 20-day EMA support.")
     else:
-        tech_score -= 6
-        signals.append("❌ Price below EMA20 resistance")
+        alpha_score -= 7
+        rationale.append("❌ **Price Action:** Trading below 20-day EMA dynamic resistance.")
 
     if float(last["MACD"]) > float(last["MACD_Signal"]):
-        tech_score += 10
-        signals.append("✅ MACD above Signal line — Bullish momentum")
+        alpha_score += 10
+        rationale.append("✅ **Momentum:** Positive MACD spread above signal line.")
     else:
-        tech_score -= 10
-        signals.append("❌ MACD below Signal line — Bearish momentum")
+        alpha_score -= 10
+        rationale.append("❌ **Momentum:** Negative MACD spread below signal line.")
 
-    if 40 <= rsi <= 65:
-        tech_score += 6
-        signals.append(f"✅ RSI {rsi:.1f} — Healthy accumulation zone")
-    elif rsi > 70:
-        tech_score -= 10
-        signals.append(f"⚠️ RSI {rsi:.1f} — Overbought, pullback risk")
+    if 42 <= rsi <= 65:
+        alpha_score += 7
+        rationale.append(f"✅ **RSI Regime ({rsi:.1f}):** Institutional accumulation band without exhaustion.")
+    elif rsi > 72:
+        alpha_score -= 10
+        rationale.append(f"⚠️ **RSI Regime ({rsi:.1f}):** Overbought territory — high mean-reversion pullback risk.")
     elif rsi < 30:
-        tech_score += 4
-        signals.append(f"⚠️ RSI {rsi:.1f} — Oversold, bounce candidate (higher risk)")
+        alpha_score += 4
+        rationale.append(f"💡 **RSI Regime ({rsi:.1f}):** Deeply oversold — contrarian bounce potential, scale carefully.")
 
     mom30 = 0.0
     if len(df) >= 30:
-        mom30 = (float(df["Close"].iloc[-1]) / float(df["Close"].iloc[-30]) - 1.0) * 100.0
+        mom30 = (close / float(df["Close"].iloc[-30]) - 1.0) * 100.0
         if mom30 > 5:
-            tech_score += 8
-            signals.append(f"✅ 30-day momentum +{mom30:.1f}%")
+            alpha_score += 8
+            rationale.append(f"✅ **30D Relative Strength:** +{mom30:.1f}% positive trailing momentum.")
         elif mom30 < -5:
-            tech_score -= 8
-            signals.append(f"❌ 30-day momentum {mom30:.1f}%")
+            alpha_score -= 8
+            rationale.append(f"❌ **30D Relative Strength:** {mom30:.1f}% negative trailing momentum.")
 
-    if pd.notna(last["BB_Upper"]) and close > float(last["BB_Upper"]):
-        tech_score -= 4
-        signals.append("⚠️ Above Upper Bollinger Band — Short-term stretched")
-    elif pd.notna(last["BB_Lower"]) and close < float(last["BB_Lower"]):
-        tech_score += 4
-        signals.append("💡 Below Lower Bollinger Band — Mean-reversion zone")
+    alpha_score = max(0.0, min(100.0, alpha_score))
 
+    # 2. Risk & Tail Quality Score (0-100)
+    risk_score = 55.0
     var95 = var_metrics["var95_1d_pct"]
-    if var95 > 4.0:
-        tech_score -= 8
-        signals.append(f"⚠️ High 1-Day 95% VaR ({var95:.2f}%) — Elevated downside tail risk")
+    cvar95 = var_metrics["cvar95_1d_pct"]
+    sharpe = var_metrics["sharpe"]
+    sortino = var_metrics["sortino"]
+
+    if sharpe >= 1.0:
+        risk_score += 15
+        rationale.append(f"✅ **Risk-Adjusted Alpha:** Strong Sharpe ({sharpe:.2f}) and Sortino ({sortino:.2f}).")
+    elif sharpe < 0:
+        risk_score -= 12
+        rationale.append(f"❌ **Risk-Adjusted Alpha:** Negative Sharpe ({sharpe:.2f}) — return not compensating risk.")
+
+    if var95 > 4.0 or cvar95 > 5.5:
+        risk_score -= 15
+        rationale.append(f"⚠️ **Tail Risk Alert:** 1D 95% VaR is -{var95:.2f}% (CVaR -{cvar95:.2f}%). Size down.")
     elif 0 < var95 <= 2.5:
-        tech_score += 4
-        signals.append(f"✅ Controlled 1-Day 95% VaR ({var95:.2f}%)")
+        risk_score += 10
+        rationale.append(f"✅ **Tail Control:** Contained 1D 95% VaR at -{var95:.2f}%.")
 
-    tech_score = max(0.0, min(100.0, tech_score))
+    end_prices = boot_paths[:, -1]
+    boot_p5_loss = ((np.percentile(end_prices, 5) / close) - 1.0) * 100.0
+    boot_p95_gain = ((np.percentile(end_prices, 95) / close) - 1.0) * 100.0
+    risk_score = max(0.0, min(100.0, risk_score))
+
+    # 3. Sentiment & Market Mood Blend
     mood_score = mood_info["score"]
-    news_component = max(0.0, min(100.0, 50.0 + stock_news_score * 50.0))
+    news_score = max(0.0, min(100.0, 50.0 + stock_news_score * 50.0))
 
-    # Weighted blend: 60% Technicals & Risk, 25% Overall NEPSE Market Mood, 15% Stock News Sentiment
-    final_score = round(0.60 * tech_score + 0.25 * mood_score + 0.15 * news_component, 1)
+    # Institutional Weighting: 45% Alpha/Trend, 25% Risk/VaR Quality, 20% Market Mood, 10% Stock News
+    composite = round(0.45 * alpha_score + 0.25 * risk_score + 0.20 * mood_score + 0.10 * news_score, 1)
 
-    if final_score >= 72:
-        decision = "PURCHASE / BUY"
+    if composite >= 72:
+        action = "PURCHASE (STRONG BUY / OVERWEIGHT)"
+        short_call = "PURCHASE"
         badge = "success"
-    elif final_score >= 58:
-        decision = "ACCUMULATE / BUY"
+        conviction = "High Conviction"
+        target_alloc_pct = min(20.0, max(8.0, round(18.0 - var95 * 1.5, 1)))
+    elif composite >= 58:
+        action = "PURCHASE (ACCUMULATE)"
+        short_call = "PURCHASE"
         badge = "success"
-    elif final_score >= 44:
-        decision = "HOLD / WATCH"
+        conviction = "Moderate-High Conviction"
+        target_alloc_pct = min(14.0, max(5.0, round(12.0 - var95 * 1.0, 1)))
+    elif composite >= 44:
+        action = "HOLD (NEUTRAL / MONITOR)"
+        short_call = "HOLD"
         badge = "warning"
-    elif final_score >= 32:
-        decision = "REDUCE / SELL"
+        conviction = "Neutral / Wait for Confirmation"
+        target_alloc_pct = 5.0
+    elif composite >= 32:
+        action = "SALE (REDUCE / TRIM)"
+        short_call = "SALE"
         badge = "error"
+        conviction = "Defensive / Trim Exposure"
+        target_alloc_pct = 0.0
     else:
-        decision = "SELL / AVOID"
+        action = "SALE (EXIT / AVOID)"
+        short_call = "SALE"
         badge = "error"
+        conviction = "High Conviction Exit"
+        target_alloc_pct = 0.0
+
+    # Volatility-budgeted Stop-Loss (2 * ATR14 or 2.5 * 1D VaR) & Target (20D high / 3 * ATR14)
+    stop_dist = max(atr * 1.8, close * (var95 / 100.0) * 2.0)
+    stop_loss = max(0.0, close - stop_dist)
+    recent_res = float(df.tail(20)["High"].max())
+    target_price = max(recent_res, close + stop_dist * 2.0)
+    rr_ratio = (target_price - close) / max(1e-6, (close - stop_loss))
+    alloc_npr = portfolio_npr * (target_alloc_pct / 100.0)
+    est_shares = int(alloc_npr // close) if close > 0 else 0
 
     return {
-        "final_score": final_score,
-        "tech_score": round(tech_score, 1),
-        "decision": decision,
+        "composite": composite,
+        "alpha_score": round(alpha_score, 1),
+        "risk_score": round(risk_score, 1),
+        "action": action,
+        "short_call": short_call,
         "badge": badge,
-        "signals": signals,
-        "rsi": rsi,
-        "mom30": mom30,
+        "conviction": conviction,
+        "target_alloc_pct": target_alloc_pct,
+        "alloc_npr": alloc_npr,
+        "est_shares": est_shares,
+        "stop_loss": stop_loss,
+        "target_price": target_price,
+        "rr_ratio": rr_ratio,
+        "boot_p5_loss": boot_p5_loss,
+        "boot_p95_gain": boot_p95_gain,
+        "rationale": rationale,
     }
 
 
-def run_monte_carlo(last_price, log_returns, days=30, simulations=5000, sentiment_adj=0.0, fixed_seed=False):
-    rets = log_returns.dropna()
-    if len(rets) < 2:
-        mu, sigma = 0.0, 0.02
-    else:
-        mu = float(rets.mean()) + sentiment_adj * 0.0015
-        sigma = float(rets.std())
-        if sigma == 0 or np.isnan(sigma):
-            sigma = 0.02
-
-    rng = np.random.default_rng(42 if fixed_seed else None)
-    drift = mu - 0.5 * (sigma ** 2)
-    daily = rng.normal(drift, sigma, size=(simulations, days))
-    paths = last_price * np.exp(np.cumsum(daily, axis=1))
-    paths = np.hstack([np.full((simulations, 1), last_price), paths])
-    return paths
-
-
-# ---------- 6. TRADINGVIEW-STYLE CHART BUILDER ----------
+# ---------- 7. TRADINGVIEW-STYLE CHART ----------
 def build_tradingview_chart(df, symbol, show_bb=True, lower_pane="RSI"):
     fig = make_subplots(
         rows=3,
@@ -738,7 +934,6 @@ def build_tradingview_chart(df, symbol, show_bb=True, lower_pane="RSI"):
         row_heights=[0.62, 0.18, 0.20],
     )
 
-    # Candles (TradingView colors)
     fig.add_trace(
         go.Candlestick(
             x=df.index,
@@ -755,22 +950,12 @@ def build_tradingview_chart(df, symbol, show_bb=True, lower_pane="RSI"):
         row=1,
         col=1,
     )
-    fig.add_trace(
-        go.Scatter(x=df.index, y=df["EMA20"], mode="lines", name="EMA 20", line=dict(color="#f59e0b", width=1.5)),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(x=df.index, y=df["EMA50"], mode="lines", name="EMA 50", line=dict(color="#3b82f6", width=1.5)),
-        row=1,
-        col=1,
-    )
+    fig.add_trace(go.Scatter(x=df.index, y=df["EMA20"], mode="lines", name="EMA 20", line=dict(color="#f59e0b", width=1.5)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df["EMA50"], mode="lines", name="EMA 50", line=dict(color="#38bdf8", width=1.5)), row=1, col=1)
+
     if show_bb and "BB_Upper" in df.columns:
         fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["BB_Upper"], mode="lines", name="BB Upper",
-                line=dict(color="rgba(148,163,184,0.5)", width=1, dash="dot"),
-            ),
+            go.Scatter(x=df.index, y=df["BB_Upper"], mode="lines", name="BB Upper", line=dict(color="rgba(148,163,184,0.5)", width=1, dash="dot")),
             row=1,
             col=1,
         )
@@ -784,27 +969,17 @@ def build_tradingview_chart(df, symbol, show_bb=True, lower_pane="RSI"):
             col=1,
         )
 
-    # Volume
     vol_colors = np.where(df["Close"] >= df["Open"], "rgba(38,166,154,0.7)", "rgba(239,83,80,0.7)")
-    fig.add_trace(
-        go.Bar(x=df.index, y=df["Volume"], marker_color=vol_colors, name="Volume", showlegend=False),
-        row=2,
-        col=1,
-    )
+    fig.add_trace(go.Bar(x=df.index, y=df["Volume"], marker_color=vol_colors, name="Volume", showlegend=False), row=2, col=1)
 
-    # Bottom Oscillator (RSI or MACD)
     if lower_pane == "RSI":
-        fig.add_trace(
-            go.Scatter(x=df.index, y=df["RSI"], mode="lines", name="RSI (14)", line=dict(color="#a855f7", width=1.5)),
-            row=3,
-            col=1,
-        )
+        fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], mode="lines", name="RSI (14)", line=dict(color="#a855f7", width=1.5)), row=3, col=1)
         fig.add_hline(y=70, line_dash="dash", line_color="rgba(239,83,80,0.6)", row=3, col=1)
         fig.add_hline(y=30, line_dash="dash", line_color="rgba(38,166,154,0.6)", row=3, col=1)
     else:
         hist_colors = np.where(df["MACD_Hist"] >= 0, "#26a69a", "#ef5350")
         fig.add_trace(go.Bar(x=df.index, y=df["MACD_Hist"], marker_color=hist_colors, name="MACD Hist"), row=3, col=1)
-        fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], mode="lines", name="MACD", line=dict(color="#3b82f6", width=1.3)), row=3, col=1)
+        fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], mode="lines", name="MACD", line=dict(color="#38bdf8", width=1.3)), row=3, col=1)
         fig.add_trace(go.Scatter(x=df.index, y=df["MACD_Signal"], mode="lines", name="Signal", line=dict(color="#f59e0b", width=1.3)), row=3, col=1)
 
     fig.update_layout(
@@ -812,7 +987,7 @@ def build_tradingview_chart(df, symbol, show_bb=True, lower_pane="RSI"):
         paper_bgcolor="#131722",
         plot_bgcolor="#131722",
         height=680,
-        title=f"{symbol} — TradingView-Style Interactive Chart",
+        title=f"{symbol} — TradingView-Style Live Market Chart",
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
@@ -823,14 +998,13 @@ def build_tradingview_chart(df, symbol, show_bb=True, lower_pane="RSI"):
     return fig
 
 
-# ---------- 7. SIDEBAR & DATA LOADING ----------
-st.sidebar.title("🇳🇵 NEPSE Stock Informer")
+# ---------- 8. SIDEBAR & LIVE DATA LOAD ----------
+st.sidebar.title("🇳🇵 NEPSE Quant Fund")
 live_df, live_source, index_info = fetch_live_market()
 
 all_symbols = list(STOCKS.keys())
 if not live_df.empty:
-    live_syms = sorted(live_df["Symbol"].unique().tolist())
-    all_symbols = sorted(list(set(all_symbols) | set(live_syms)))
+    all_symbols = sorted(list(set(all_symbols) | set(live_df["Symbol"].unique().tolist())))
 
 default_idx = all_symbols.index("UPPER") if "UPPER" in all_symbols else 0
 symbol_input = st.sidebar.selectbox("Select NEPSE Stock", all_symbols, index=default_idx)
@@ -848,28 +1022,24 @@ pct_threshold = st.sidebar.slider("Unusual Move % Threshold", 1.5, 9.0, 3.0, 0.5
 vol_mult = st.sidebar.slider("Volume Spike Multiplier", 1.5, 5.0, 2.0, 0.5)
 
 st.sidebar.markdown("### 📂 Upload Price History")
-uploaded_file = st.sidebar.file_uploader(
-    "Upload CSV or Excel (.csv, .xlsx)", type=["csv", "xlsx", "xls"]
-)
+uploaded_file = st.sidebar.file_uploader("Upload CSV or Excel (.csv, .xlsx)", type=["csv", "xlsx", "xls"])
 use_demo = st.sidebar.checkbox("Use demo history if API/CSV unavailable", value=True)
 include_live_bar = st.sidebar.checkbox("Append live price as today's bar", value=True)
-portfolio_npr = st.sidebar.number_input("Portfolio Size for VaR (NPR)", min_value=10000, value=100000, step=10000)
+portfolio_npr = st.sidebar.number_input("Fund Capital / VaR Base (NPR)", min_value=10000, value=100000, step=10000)
 
 if st.sidebar.button("🔄 Refresh Live Market & Data"):
     st.cache_data.clear()
     st.session_state.pop("notified_unusual", None)
     st.rerun()
 
-# Detect unusual movements immediately when app opens
 unusual_df = detect_unusual_movements(live_df, pct_thresh=pct_threshold, vol_mult=vol_mult)
 
-# Load history (Priority: Uploaded file -> NepseUnofficialApi / Merolagani -> Demo)
+# Load Price History
 uploaded_df = pd.DataFrame()
-uploaded_raw = pd.DataFrame()
 history_source = "None"
 if uploaded_file is not None:
     try:
-        uploaded_df, uploaded_raw = parse_uploaded_history(uploaded_file)
+        uploaded_df, _ = parse_uploaded_history(uploaded_file)
         if not uploaded_df.empty:
             df_raw = uploaded_df.copy()
             history_source = f"Uploaded File ({uploaded_file.name})"
@@ -890,7 +1060,6 @@ if df_raw.empty:
         st.error("No historical data available. Upload CSV/Excel or enable demo history.")
         st.stop()
 
-# Live row for selected stock
 live_row = None
 if not live_df.empty:
     match_row = live_df[live_df["Symbol"] == selected_symbol]
@@ -918,8 +1087,8 @@ last_price = float(df["Close"].iloc[-1])
 prev_price = float(df["Close"].iloc[-2]) if len(df) > 1 else last_price
 day_change_pct = ((last_price - prev_price) / prev_price) * 100.0 if prev_price else 0.0
 
-# ---------- 8. HEADER & AUTO UNUSUAL MOVEMENT NOTIFICATION ON OPEN ----------
-st.title(f"🇳🇵 NEPSE Stock Informer — {selected_symbol}")
+# ---------- 9. TOP HEADER & AUTO UNUSUAL MOVEMENT ALERT ----------
+st.title(f"🇳🇵 NEPSE Quant Fund Terminal — {selected_symbol}")
 meta_parts = [f"**{company_name}**", f"Trend: **{simple_trend(df)}**", f"Live Feed: `{live_source}`", f"History: `{history_source}`"]
 if index_info.get("index"):
     idx_chg = index_info.get("pct_change")
@@ -941,22 +1110,28 @@ if not unusual_df.empty:
 elif not live_df.empty:
     st.info(f"✅ Live market scanned ({len(live_df)} stocks): No unusual moves above ±{pct_threshold:.1f}% or {vol_mult:.1f}x median volume.")
 else:
-    st.warning("⚠️ Live NEPSE feed could not be reached right now (official NEPSE server may block cloud IPs or market is offline).")
+    st.warning("⚠️ Live NEPSE feed unavailable right now (nepalstock.com may block cloud IPs or market is offline).")
 
-# Precompute news & market mood for Quant Research & News tabs
+# Shared calculations for Quant Fund Manager, News, and Portfolio
 market_news = get_news("NEPSE stock market Nepal")
 stock_news = get_news(f"{selected_symbol} NEPSE share price")
 mood_info = compute_market_mood(live_df, index_info, market_news)
 var_metrics = compute_var_metrics(df, portfolio_value=float(portfolio_npr))
+baseline_boot = run_vol_scaled_block_bootstrap(
+    last_price, df["Log_Return"], days=30, simulations=2000, block_size=5, fixed_seed=True
+)
+stock_news_avg = sum(n["score"] for n in stock_news) / len(stock_news) if stock_news else 0.0
+fund_memo = quant_fund_manager_memo(df, mood_info, stock_news_avg, var_metrics, baseline_boot, float(portfolio_npr))
 
-# ---------- 9. TABS ----------
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
+# ---------- 10. TABS ----------
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
     [
         "📊 Live Market & TradingView",
+        "💼 My Portfolio",
         "🚨 Unusual Movement",
         "📂 Price History Analyzer",
-        "🎲 Monte Carlo (5000x30D)",
-        "🤖 Quant Research & VaR",
+        "🎲 Block Bootstrap & Stress",
+        "🏛️ Quant Fund Manager & VaR",
         "📰 News & Sentiment",
         "📝 My Notes",
     ]
@@ -969,7 +1144,7 @@ with tab1:
     c1.metric("Live / Last Price", f"{display_ltp:,.2f}", f"{display_chg:+.2f}%")
     c2.metric("Period High", f"{float(df['High'].max()):,.2f}")
     c3.metric("Period Low", f"{float(df['Low'].min()):,.2f}")
-    c4.metric("RSI (14)", f"{float(df['RSI'].iloc[-1]):.1f}" if pd.notna(df["RSI"].iloc[-1]) else "NA")
+    c4.metric("Fund Manager Call", fund_memo["short_call"], f"{fund_memo['composite']}/100")
     c5.metric("Market Mood", mood_info["label"].split()[0], f"{mood_info['score']}/100")
     c6.metric("1D VaR (95%)", f"-{var_metrics['var95_1d_pct']:.2f}%")
 
@@ -994,12 +1169,166 @@ with tab1:
             ]
         st.dataframe(view_live, use_container_width=True, hide_index=True)
     else:
-        st.info("Live market table unavailable right now. Upload historical files or retry Refresh.")
+        st.info("Live market table unavailable right now. Click Refresh or check again during NEPSE hours.")
 
 with tab2:
+    st.subheader("💼 My Portfolio — Live NEPSE Auto-Valuation")
+    st.caption(
+        "Enter your NEPSE stock quantities and buy prices manually. Market value, daily change, and P&L "
+        "automatically update whenever live NEPSE data refreshes. Export CSV/Excel regularly to back up your holdings."
+    )
+
+    if "portfolio_holdings" not in st.session_state:
+        st.session_state.portfolio_holdings = {}
+
+    p_col1, p_col2 = st.columns([1, 2])
+    with p_col1:
+        with st.form("add_holding_form", clear_on_submit=False):
+            st.markdown("#### ➕ Add / Update Holding")
+            h_sym_select = st.selectbox("Select Symbol", all_symbols, index=all_symbols.index(selected_symbol) if selected_symbol in all_symbols else 0)
+            h_sym_custom = st.text_input("Or Type Symbol", "")
+            h_qty = st.number_input("Quantity (Shares)", min_value=1, value=100, step=10)
+            h_buy = st.number_input("Avg Buy Price (NPR, 0 if unknown)", min_value=0.0, value=0.0, step=10.0)
+            if st.form_submit_button("💾 Save Holding"):
+                sym_key = h_sym_custom.upper().strip() if h_sym_custom.strip() else h_sym_select
+                st.session_state.portfolio_holdings[sym_key] = {
+                    "Qty": int(h_qty),
+                    "Buy_Price": float(h_buy),
+                }
+                st.success(f"Updated {sym_key}: {int(h_qty)} shares.")
+
+        uploaded_port = st.file_uploader("Restore Portfolio Backup (.csv / .xlsx)", type=["csv", "xlsx", "xls"], key="port_upload")
+        if uploaded_port is not None:
+            try:
+                p_in = pd.read_excel(uploaded_port) if uploaded_port.name.lower().endswith((".xlsx", ".xls")) else pd.read_csv(uploaded_port)
+                p_in.columns = [str(c).strip() for c in p_in.columns]
+                if "Symbol" in p_in.columns and "Qty" in p_in.columns:
+                    restored = {}
+                    for _, pr in p_in.iterrows():
+                        s = str(pr["Symbol"]).upper().strip()
+                        q = int(_to_float(pr["Qty"], 0))
+                        bp = float(_to_float(pr.get("Buy_Price", pr.get("Avg Buy Price", 0.0)), 0.0))
+                        if s and q > 0:
+                            restored[s] = {"Qty": q, "Buy_Price": bp}
+                    if restored:
+                        st.session_state.portfolio_holdings.update(restored)
+                        st.success(f"Loaded {len(restored)} holdings from {uploaded_port.name}.")
+                else:
+                    st.error("Backup file must have `Symbol` and `Qty` columns.")
+            except Exception as e:
+                st.error(f"Could not read portfolio file: {e}")
+
+    with p_col2:
+        if not st.session_state.portfolio_holdings:
+            st.info("Your portfolio is empty. Add a stock and quantity on the left to track live NEPSE valuation.")
+        else:
+            live_lookup = {}
+            if not live_df.empty:
+                for _, lr in live_df.iterrows():
+                    live_lookup[str(lr["Symbol"]).upper().strip()] = lr
+
+            port_rows = []
+            for sym_k, info in st.session_state.portfolio_holdings.items():
+                qty = info["Qty"]
+                buy_p = info["Buy_Price"]
+                lr = live_lookup.get(sym_k)
+                if lr is not None and pd.notna(lr["LTP"]):
+                    ltp = float(lr["LTP"])
+                    chg_pct = float(lr["Change %"]) if pd.notna(lr["Change %"]) else 0.0
+                    prev_c = float(lr["Prev Close"]) if pd.notna(lr["Prev Close"]) else (
+                        ltp / (1.0 + chg_pct / 100.0) if (1.0 + chg_pct / 100.0) != 0 else ltp
+                    )
+                    price_src = "Live NEPSE"
+                else:
+                    ltp = buy_p if buy_p > 0 else 0.0
+                    chg_pct = 0.0
+                    prev_c = ltp
+                    price_src = "Cost / Offline"
+
+                mkt_val = qty * ltp
+                today_pnl = qty * (ltp - prev_c)
+                invested = qty * buy_p if buy_p > 0 else 0.0
+                total_pnl = (mkt_val - invested) if buy_p > 0 else 0.0
+                total_pnl_pct = ((ltp / buy_p) - 1.0) * 100.0 if buy_p > 0 else 0.0
+
+                port_rows.append(
+                    {
+                        "Symbol": sym_k,
+                        "Qty": qty,
+                        "Avg Buy Price": round(buy_p, 2),
+                        "Live LTP": round(ltp, 2),
+                        "Day Change %": round(chg_pct, 2),
+                        "Today P&L (NPR)": round(today_pnl, 2),
+                        "Invested (NPR)": round(invested, 2),
+                        "Current Value (NPR)": round(mkt_val, 2),
+                        "Total P&L (NPR)": round(total_pnl, 2),
+                        "Total P&L %": round(total_pnl_pct, 2),
+                        "Source": price_src,
+                    }
+                )
+
+            port_df = pd.DataFrame(port_rows)
+            total_val = float(port_df["Current Value (NPR)"].sum())
+            total_inv = float(port_df["Invested (NPR)"].sum())
+            total_today = float(port_df["Today P&L (NPR)"].sum())
+            total_unreal = float(port_df["Total P&L (NPR)"].sum())
+            total_unreal_pct = (total_unreal / total_inv * 100.0) if total_inv > 0 else 0.0
+            port_df["Weight %"] = np.where(total_val > 0, (port_df["Current Value (NPR)"] / total_val * 100.0).round(1), 0.0)
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Total Portfolio Value", f"NPR {total_val:,.2f}")
+            k2.metric("Today's Live P&L", f"NPR {total_today:+,.2f}")
+            k3.metric("Total Invested", f"NPR {total_inv:,.2f}")
+            k4.metric("Unrealized P&L", f"NPR {total_unreal:+,.2f}", f"{total_unreal_pct:+.2f}%")
+
+            st.dataframe(port_df, use_container_width=True, hide_index=True)
+
+            # Remove holding & Download controls
+            rc1, rc2, rc3 = st.columns(3)
+            del_sym = rc1.selectbox("Remove Symbol", list(st.session_state.portfolio_holdings.keys()))
+            if rc1.button("🗑️ Remove Selected"):
+                st.session_state.portfolio_holdings.pop(del_sym, None)
+                st.rerun()
+
+            backup_df = pd.DataFrame(
+                [{"Symbol": k, "Qty": v["Qty"], "Buy_Price": v["Buy_Price"]} for k, v in st.session_state.portfolio_holdings.items()]
+            )
+            rc2.download_button(
+                "⬇️ Export Portfolio CSV",
+                data=backup_df.to_csv(index=False).encode("utf-8"),
+                file_name="nepse_portfolio.csv",
+                mime="text/csv",
+            )
+            p_xlsx = io.BytesIO()
+            port_df.to_excel(p_xlsx, index=False, engine="openpyxl")
+            rc3.download_button(
+                "⬇️ Export Valuation Excel",
+                data=p_xlsx.getvalue(),
+                file_name="nepse_portfolio_valuation.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+
+            # Visuals: Allocation & P&L
+            if total_val > 0:
+                vc1, vc2 = st.columns(2)
+                with vc1:
+                    fig_alloc = go.Figure(
+                        go.Pie(labels=port_df["Symbol"], values=port_df["Current Value (NPR)"], hole=0.45)
+                    )
+                    fig_alloc.update_layout(template="plotly_dark", height=320, title="Portfolio Allocation by Live Value")
+                    st.plotly_chart(fig_alloc, use_container_width=True)
+                with vc2:
+                    pnl_colors = np.where(port_df["Total P&L (NPR)"] >= 0, "#10b981", "#ef4444")
+                    fig_pnl = go.Figure(
+                        go.Bar(x=port_df["Symbol"], y=port_df["Total P&L (NPR)"], marker_color=pnl_colors)
+                    )
+                    fig_pnl.update_layout(template="plotly_dark", height=320, title="Unrealized P&L by Stock (NPR)")
+                    st.plotly_chart(fig_pnl, use_container_width=True)
+
+with tab3:
     st.subheader("🚨 Unusual Movement Screener & Notification Center")
     st.write(
-        f"Automatically screens live NEPSE data on startup. Current triggers: **|Change| ≥ {pct_threshold:.1f}%**, "
+        f"Automatically screens live NEPSE data on startup. Triggers: **|Change| ≥ {pct_threshold:.1f}%**, "
         f"**Near Circuit (≥9%)**, or **Volume ≥ {vol_mult:.1f}x market median**."
     )
     if unusual_df.empty:
@@ -1018,7 +1347,7 @@ with tab2:
             else:
                 st.error(f"🔴 **{r['Symbol']}** (LTP: {r['LTP']:,.2f}) — {r['Trigger Reason']}")
 
-with tab3:
+with tab4:
     st.subheader("📂 Price History Analyzer (Uploaded CSV / Excel & Active Dataset)")
     if uploaded_file is not None and not uploaded_df.empty:
         st.success(f"Analyzing uploaded file: **{uploaded_file.name}** ({len(df)} trading days)")
@@ -1042,7 +1371,6 @@ with tab3:
     a4.metric("Best / Worst Day", f"{best_day:+.2f}%", f"{worst_day:+.2f}%")
     a5.metric("Max Drawdown", f"{var_metrics['max_dd_pct']:.2f}%")
 
-    # Support & Resistance levels
     recent20 = df.tail(20)
     res20 = float(recent20["High"].max())
     sup20 = float(recent20["Low"].min())
@@ -1054,58 +1382,55 @@ with tab3:
 
     col_d1, col_d2 = st.columns(2)
     with col_d1:
-        rets_pct = (df["Daily_Return"].dropna() * 100.0)
+        rets_pct = df["Daily_Return"].dropna() * 100.0
         fig_dist = go.Figure()
-        fig_dist.add_trace(go.Histogram(x=rets_pct[rets_pct >= 0], name="Up Days", marker_color="#22c55e", opacity=0.75))
-        fig_dist.add_trace(go.Histogram(x=rets_pct[rets_pct < 0], name="Down Days", marker_color="#ef4444", opacity=0.75))
-        fig_dist.update_layout(
-            template="plotly_dark", barmode="overlay", height=360,
-            title="Daily Return Distribution (%)", xaxis_title="Daily Return %", yaxis_title="Days"
-        )
+        fig_dist.add_trace(go.Histogram(x=rets_pct[rets_pct >= 0], name="Up Days", marker_color="#10b981", opacity=0.8))
+        fig_dist.add_trace(go.Histogram(x=rets_pct[rets_pct < 0], name="Down Days", marker_color="#ef4444", opacity=0.8))
+        fig_dist.update_layout(template="plotly_dark", barmode="overlay", height=360, title="Daily Return Distribution (%)", xaxis_title="Return %", yaxis_title="Days")
         st.plotly_chart(fig_dist, use_container_width=True)
 
     with col_d2:
         fig_dd = go.Figure()
         fig_dd.add_trace(
-            go.Scatter(
-                x=df.index, y=df["Drawdown_Pct"], mode="lines",
-                fill="tozeroy", line=dict(color="#ef4444"), fillcolor="rgba(239,68,68,0.25)",
-                name="Drawdown %"
-            )
+            go.Scatter(x=df.index, y=df["Drawdown_Pct"], mode="lines", fill="tozeroy", line=dict(color="#ef4444"), fillcolor="rgba(239,68,68,0.25)", name="Drawdown %")
         )
-        fig_dd.update_layout(
-            template="plotly_dark", height=360,
-            title="Historical Drawdown Curve (%)", yaxis_title="Drawdown %"
-        )
+        fig_dd.update_layout(template="plotly_dark", height=360, title="Historical Drawdown Curve (%)", yaxis_title="Drawdown %")
         st.plotly_chart(fig_dd, use_container_width=True)
 
     st.dataframe(df.tail(30).sort_index(ascending=False), use_container_width=True)
-    analyzed_csv = df.to_csv().encode("utf-8")
     st.download_button(
         "⬇️ Download Analyzed History with Indicators (CSV)",
-        data=analyzed_csv,
+        data=df.to_csv().encode("utf-8"),
         file_name=f"{selected_symbol}_analyzed_history.csv",
         mime="text/csv",
     )
 
-with tab4:
-    st.subheader("🎲 Monte Carlo Simulation — 5,000 Runs × 30-Day Forecast")
-    mc1, mc2, mc3, mc4 = st.columns(4)
-    simulations = mc1.slider("Simulations", 1000, 10000, 5000, step=1000)
-    days = mc2.slider("Forecast Days", 7, 90, 30)
-    use_news_drift = mc3.checkbox("Adjust drift with news sentiment", value=True)
-    fixed_seed = mc4.checkbox("Reproducible seed", value=False)
+with tab5:
+    st.subheader("🎲 Volatility-Scaled Block Bootstrap (Zero Drift) & Stress Scenarios")
+    st.caption(
+        "Replaces Gaussian Monte Carlo with Volatility-Scaled Moving Block Bootstrap (strict zero drift), "
+        "preserving volatility clustering, fat tails, and multi-day autocorrelation."
+    )
 
-    sentiment_adj = 0.0
-    if use_news_drift and stock_news:
-        sentiment_adj = sum(n["score"] for n in stock_news) / len(stock_news)
+    bc1, bc2, bc3, bc4 = st.columns(4)
+    simulations = bc1.slider("Bootstrap Paths", 1000, 10000, 5000, step=1000)
+    days = bc2.slider("Forecast Horizon (Days)", 7, 90, 30)
+    block_size = bc3.slider("Block Length (Days)", 2, 10, 5)
+    fixed_seed = bc4.checkbox("Reproducible Seed", value=False)
 
-    paths = run_monte_carlo(
+    scenario_name = st.selectbox("Select Active Scenario to Plot", list(STRESS_SCENARIOS.keys()))
+    sc_cfg = STRESS_SCENARIOS[scenario_name]
+    st.info(f"**Active Model:** {sc_cfg['description']}")
+
+    paths = run_vol_scaled_block_bootstrap(
         last_price,
         df["Log_Return"],
         days=days,
         simulations=simulations,
-        sentiment_adj=sentiment_adj,
+        block_size=block_size,
+        vol_mult=sc_cfg["vol_mult"],
+        day1_shock_pct=sc_cfg["day1_shock_pct"],
+        tail_filter=sc_cfg["tail_filter"],
         fixed_seed=fixed_seed,
     )
     final_prices = paths[:, -1]
@@ -1114,117 +1439,128 @@ with tab4:
 
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Current Price", f"{last_price:,.2f}")
-    m2.metric("🟢 Probability Up", f"{prob_up:.1f}%", f"{prob_up - 50:+.1f}% vs 50%")
-    m3.metric("🔴 Probability Down", f"{prob_down:.1f}%", f"{-(prob_down - 50):+.1f}% vs 50%")
+    m2.metric("🟢 Probability Up", f"{prob_up:.1f}%")
+    m3.metric("🔴 Probability Down", f"{prob_down:.1f}%")
     m4.metric(f"Median (Day {days})", f"{np.median(final_prices):,.2f}")
-    m5.metric("95th %ile (Bull)", f"{np.percentile(final_prices, 95):,.2f}")
-    m6.metric("5th %ile (Bear)", f"{np.percentile(final_prices, 5):,.2f}")
+    m5.metric("95th %ile (Upside)", f"{np.percentile(final_prices, 95):,.2f}")
+    m6.metric("5th %ile (Stress Tail)", f"{np.percentile(final_prices, 5):,.2f}")
 
-    # Color-coded paths: Green for paths ending higher, Red for paths ending lower
-    fig_mc = go.Figure()
-    sample_rng = np.random.default_rng(7)
-    sample_idx = sample_rng.choice(paths.shape[0], size=min(120, paths.shape[0]), replace=False)
+    # Harmonious Emerald / Crimson / Gold / Violet / Cyan fan chart
+    fig_boot = go.Figure()
     x_days = list(range(days + 1))
 
+    # Shaded confidence bands (5th-95th)
+    p95_curve = np.percentile(paths, 95, axis=0)
+    p75_curve = np.percentile(paths, 75, axis=0)
+    p50_curve = np.median(paths, axis=0)
+    p25_curve = np.percentile(paths, 25, axis=0)
+    p05_curve = np.percentile(paths, 5, axis=0)
+    p01_curve = np.percentile(paths, 1, axis=0)
+
+    sample_rng = np.random.default_rng(7)
+    sample_idx = sample_rng.choice(paths.shape[0], size=min(100, paths.shape[0]), replace=False)
     shown_up = shown_down = False
     for idx in sample_idx:
         is_up = paths[idx, -1] >= last_price
-        color = "rgba(34, 197, 94, 0.22)" if is_up else "rgba(239, 68, 68, 0.22)"
-        name = "Simulated Up Path" if is_up else "Simulated Down Path"
+        color = "rgba(16, 185, 129, 0.22)" if is_up else "rgba(239, 68, 68, 0.22)"
+        name = "Bullish Path (Emerald)" if is_up else "Bearish Path (Crimson)"
         show_leg = (is_up and not shown_up) or ((not is_up) and not shown_down)
         if is_up:
             shown_up = True
         else:
             shown_down = True
-        fig_mc.add_trace(
-            go.Scatter(
-                x=x_days, y=paths[idx], mode="lines",
-                line=dict(width=0.9, color=color), name=name, showlegend=show_leg
-            )
-        )
+        fig_boot.add_trace(go.Scatter(x=x_days, y=paths[idx], mode="lines", line=dict(width=0.9, color=color), name=name, showlegend=show_leg))
 
-    fig_mc.add_trace(
-        go.Scatter(
-            x=x_days, y=np.percentile(paths, 95, axis=0), mode="lines",
-            name="95th %ile (Upside)", line=dict(color="#16a34a", width=2.5, dash="dash")
-        )
-    )
-    fig_mc.add_trace(
-        go.Scatter(
-            x=x_days, y=np.median(paths, axis=0), mode="lines",
-            name="Median Path (50th)", line=dict(color="#f59e0b", width=3.5)
-        )
-    )
-    fig_mc.add_trace(
-        go.Scatter(
-            x=x_days, y=np.percentile(paths, 5, axis=0), mode="lines",
-            name="5th %ile (Downside)", line=dict(color="#dc2626", width=2.5, dash="dash")
-        )
-    )
-    fig_mc.add_hline(y=last_price, line_dash="dot", line_color="#38bdf8", annotation_text="Current Price")
-    fig_mc.update_layout(
-        template="plotly_dark", height=520,
-        title=f"{simulations:,} Monte Carlo Paths — {days}-Day Forecast ({selected_symbol})",
-        xaxis_title="Forecast Day", yaxis_title="Simulated Price",
-    )
-    st.plotly_chart(fig_mc, use_container_width=True)
+    fig_boot.add_trace(go.Scatter(x=x_days, y=p95_curve, mode="lines", name="95th %ile (Upside)", line=dict(color="#10b981", width=2.5, dash="dash")))
+    fig_boot.add_trace(go.Scatter(x=x_days, y=p75_curve, mode="lines", name="75th %ile", line=dict(color="#34d399", width=1.4, dash="dot")))
+    fig_boot.add_trace(go.Scatter(x=x_days, y=p50_curve, mode="lines", name="Median Path (Zero Drift)", line=dict(color="#f59e0b", width=3.5)))
+    fig_boot.add_trace(go.Scatter(x=x_days, y=p25_curve, mode="lines", name="25th %ile", line=dict(color="#f87171", width=1.4, dash="dot")))
+    fig_boot.add_trace(go.Scatter(x=x_days, y=p05_curve, mode="lines", name="5th %ile (Downside)", line=dict(color="#ef4444", width=2.5, dash="dash")))
+    fig_boot.add_trace(go.Scatter(x=x_days, y=p01_curve, mode="lines", name="1st %ile (Extreme Tail)", line=dict(color="#a855f7", width=2.0, dash="dashdot")))
+    fig_boot.add_hline(y=last_price, line_dash="dot", line_color="#38bdf8", annotation_text="Spot Price")
 
-    # Color-coded Day-N terminal distribution
+    fig_boot.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0f172a",
+        plot_bgcolor="#0f172a",
+        height=540,
+        title=f"{simulations:,} Paths — {scenario_name} ({days}D, Block={block_size}D)",
+        xaxis_title="Forecast Trading Day",
+        yaxis_title="Projected Price (NPR)",
+    )
+    st.plotly_chart(fig_boot, use_container_width=True)
+
     fig_term = go.Figure()
-    fig_term.add_trace(go.Histogram(x=final_prices[final_prices >= last_price], name="Ending Higher (Green)", marker_color="#22c55e", opacity=0.8))
-    fig_term.add_trace(go.Histogram(x=final_prices[final_prices < last_price], name="Ending Lower (Red)", marker_color="#ef4444", opacity=0.8))
+    fig_term.add_trace(go.Histogram(x=final_prices[final_prices >= last_price], name=f"Up ({prob_up:.1f}%)", marker_color="#10b981", opacity=0.82))
+    fig_term.add_trace(go.Histogram(x=final_prices[final_prices < last_price], name=f"Down ({prob_down:.1f}%)", marker_color="#ef4444", opacity=0.82))
     fig_term.add_vline(x=last_price, line_dash="dot", line_color="#38bdf8")
     fig_term.update_layout(
-        template="plotly_dark", barmode="overlay", height=320,
-        title=f"Day {days} Simulated Price Distribution ({prob_up:.1f}% Up / {prob_down:.1f}% Down)",
-        xaxis_title="Projected Price", yaxis_title="Simulation Count",
+        template="plotly_dark", paper_bgcolor="#0f172a", plot_bgcolor="#0f172a",
+        barmode="overlay", height=300,
+        title=f"Day {days} Terminal Price Distribution — {scenario_name}",
+        xaxis_title="Projected Price (NPR)", yaxis_title="Frequency",
     )
     st.plotly_chart(fig_term, use_container_width=True)
 
-with tab5:
-    st.subheader("🤖 Quant Research, Market Mood, Decision & Value at Risk (VaR)")
+    st.markdown("### ⚡ Stress Scenario Matrix Comparison")
+    stress_df = summarize_bootstrap_scenarios(last_price, df["Log_Return"], days, min(simulations, 5000), block_size, fixed_seed)
+    st.dataframe(stress_df, use_container_width=True, hide_index=True)
 
-    stock_news_avg = sum(n["score"] for n in stock_news) / len(stock_news) if stock_news else 0.0
-    q_res = quant_research_decision(df, mood_info, stock_news_avg, var_metrics)
+with tab6:
+    st.subheader("🏛️ Quant Fund Manager Research Desk & Value at Risk (VaR)")
 
-    # Decision Banner
-    dec_text = f"**Quant Research Verdict for {selected_symbol}: `{q_res['decision']}`** | Composite Score: **{q_res['final_score']} / 100** (Technicals: {q_res['tech_score']}/100 | Market Mood: {mood_info['score']}/100)"
-    if q_res["badge"] == "success":
-        st.success(dec_text)
-    elif q_res["badge"] == "warning":
-        st.warning(dec_text)
+    # Executive Fund Manager Recommendation Card
+    verdict_header = (
+        f"### Fund Manager Call for `{selected_symbol}`: **{fund_memo['action']}**\n"
+        f"**Composite Quant Score:** `{fund_memo['composite']} / 100` | **Conviction:** `{fund_memo['conviction']}` | "
+        f"**Alpha Score:** `{fund_memo['alpha_score']}/100` | **Risk Quality:** `{fund_memo['risk_score']}/100` | "
+        f"**Market Mood:** `{mood_info['score']}/100`"
+    )
+    if fund_memo["badge"] == "success":
+        st.success(verdict_header)
+    elif fund_memo["badge"] == "warning":
+        st.warning(verdict_header)
     else:
-        st.error(dec_text)
+        st.error(verdict_header)
 
-    # Market Mood section
-    st.markdown("### 🌡️ NEPSE Market Mood")
+    st.markdown("### 📋 Fund Manager Execution Plan & Position Sizing")
+    fm1, fm2, fm3, fm4, fm5 = st.columns(5)
+    fm1.metric("Action Mandate", fund_memo["short_call"])
+    fm2.metric("Target Allocation", f"{fund_memo['target_alloc_pct']:.1f}%", f"NPR {fund_memo['alloc_npr']:,.0f}")
+    fm3.metric("Suggested Size", f"{fund_memo['est_shares']:,} shares", f"@ {last_price:,.2f}")
+    fm4.metric("Risk Stop-Loss", f"{fund_memo['stop_loss']:,.2f}", f"{((fund_memo['stop_loss']/last_price)-1)*100:+.1f}%")
+    fm5.metric("Upside Target / R:R", f"{fund_memo['target_price']:,.2f}", f"R:R {fund_memo['rr_ratio']:.2f}x")
+
+    st.markdown("### 🌡️ NEPSE Macro Market Mood")
     mm1, mm2, mm3, mm4, mm5 = st.columns(5)
-    mm1.metric("Market Mood", mood_info["label"])
-    mm2.metric("Mood Score", f"{mood_info['score']} / 100")
+    mm1.metric("Market Regime", mood_info["label"])
+    mm2.metric("Mood Index", f"{mood_info['score']} / 100")
     mm3.metric("Advancers / Decliners", f"{mood_info['advancers']} / {mood_info['decliners']}")
-    mm4.metric("Advance/Decline Ratio", f"{mood_info['ad_ratio']:.2f}")
-    mm5.metric("Market News Sentiment", f"{mood_info['news_avg']:+.2f}")
+    mm4.metric("A/D Breadth Ratio", f"{mood_info['ad_ratio']:.2f}")
+    mm5.metric("Market News Bias", f"{mood_info['news_avg']:+.2f}")
 
-    # VaR Value section
-    st.markdown(f"### 🛡️ Value at Risk (VaR) & Risk Metrics (Portfolio: NPR {portfolio_npr:,.0f})")
+    st.markdown(f"### 🛡️ Value at Risk (VaR) & Tail Metrics (Capital Base: NPR {portfolio_npr:,.0f})")
     v1, v2, v3, v4, v5, v6 = st.columns(6)
     v1.metric("1D Hist. VaR (95%)", f"-{var_metrics['var95_1d_pct']:.2f}%", f"-NPR {var_metrics['var95_1d_npr']:,.0f}", delta_color="off")
     v2.metric("1D Hist. VaR (99%)", f"-{var_metrics['var99_1d_pct']:.2f}%", f"-NPR {var_metrics['var99_1d_npr']:,.0f}", delta_color="off")
     v3.metric("1D Param. VaR (95%)", f"-{var_metrics['param_var95_1d_pct']:.2f}%")
     v4.metric("30D VaR (95%)", f"-{var_metrics['var95_30d_pct']:.2f}%", f"-NPR {var_metrics['var95_30d_npr']:,.0f}", delta_color="off")
-    v5.metric("CVaR / Expected Shortfall", f"-{var_metrics['cvar95_1d_pct']:.2f}%")
-    v6.metric("Sharpe / Max DD", f"{var_metrics['sharpe']:.2f}", f"DD {var_metrics['max_dd_pct']:.1f}%", delta_color="off")
+    v5.metric("CVaR (95% Tail)", f"-{var_metrics['cvar95_1d_pct']:.2f}%")
+    v6.metric("Sharpe / Sortino", f"{var_metrics['sharpe']:.2f} / {var_metrics['sortino']:.2f}", f"MaxDD {var_metrics['max_dd_pct']:.1f}%", delta_color="off")
 
-    st.markdown("### 📌 Technical & Risk Signal Breakdown")
-    for s in q_res["signals"]:
-        st.write(s)
-
-    st.caption(
-        "Educational & quantitative research model only — not personalized financial advice. "
-        "VaR estimates historical/parametric downside risk under normal conditions."
+    st.markdown(
+        f"**Zero-Drift Bootstrap 30D Range (5th–95th %ile):** `{fund_memo['boot_p5_loss']:+.1f}%` downside tail vs `{fund_memo['boot_p95_gain']:+.1f}%` upside tail."
     )
 
-with tab6:
+    st.markdown("### 🧠 Fund Manager Research Rationale")
+    for line in fund_memo["rationale"]:
+        st.write(line)
+
+    st.caption(
+        "Quantitative fund management model for educational & research purposes only — not regulated investment advice."
+    )
+
+with tab7:
     st.subheader("📰 News & Sentiment (Favourable = Green | Non Favourable = Red)")
     n_col1, n_col2 = st.columns([1, 1])
     scope = n_col1.radio("News Scope", ["Selected Stock Only", "All NEPSE Market"], horizontal=True)
@@ -1260,7 +1596,7 @@ with tab6:
             else:
                 st.info(f"🟡 **NEUTRAL** (Score: {n['score']:.2f}) — [{n['title']}]({n['link']})\n\n_{n['date']}_")
 
-with tab7:
+with tab8:
     st.subheader("📝 My Notes & Trade Journal")
     categories = ["Trade Journal", "Research Notes", "Watchlist Notes", "Reminders"]
     if "notes" not in st.session_state:
@@ -1271,7 +1607,7 @@ with tab7:
                 "title": "Welcome",
                 "stock": selected_symbol,
                 "date": str(datetime.date.today()),
-                "text": "Log your buy/hold/sell rationale here and export CSV/Excel regularly as backup.",
+                "text": "Log your Purchase/Hold/Sale rationale here and download CSV/Excel regularly as backup.",
             }
         )
 
@@ -1334,5 +1670,5 @@ with tab7:
 
 st.caption(
     "Disclaimer: For education and research only. Live data via NepseUnofficialApi / Merolagani may be delayed or unavailable "
-    "outside trading hours. Quant decisions, VaR, and Monte Carlo simulations are statistical tools, not financial advice."
+    "outside trading hours. Quant Fund Manager calls, VaR, and Block Bootstrap stress simulations are statistical tools, not financial advice."
 )
