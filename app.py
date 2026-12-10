@@ -18,20 +18,56 @@ st.set_page_config(
     layout="wide",
 )
 
-# Subtle cohesive styling for sliders, cards, and badges
+# Rich dark quant-terminal styling for dashboard, tabs, cards, and sliders
 st.markdown(
     """
     <style>
-    /* Harmonize slider accent and metric cards */
-    div[data-baseweb="slider"] div[role="slider"] {
-        background-color: #10b981 !important;
-        border-color: #10b981 !important;
+    .stApp {
+        background: linear-gradient(180deg, #0b1120 0%, #0f172a 55%, #111827 100%);
     }
+    section[data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #0f172a 0%, #162033 100%);
+        border-right: 1px solid rgba(56, 189, 248, 0.18);
+    }
+    /* Colorful sliders */
+    div[data-baseweb="slider"] div[role="slider"] {
+        background: linear-gradient(135deg, #10b981, #06b6d4) !important;
+        border: 2px solid #ecfdf5 !important;
+        box-shadow: 0 0 10px rgba(16, 185, 129, 0.55);
+    }
+    div[data-baseweb="slider"] > div > div > div:nth-child(2) {
+        background: linear-gradient(90deg, #10b981, #06b6d4) !important;
+    }
+    /* Metric cards */
     div[data-testid="stMetric"] {
-        background: rgba(30, 41, 59, 0.35);
-        border: 1px solid rgba(148, 163, 184, 0.2);
-        padding: 10px 14px;
-        border-radius: 10px;
+        background: linear-gradient(145deg, rgba(30, 41, 59, 0.78), rgba(15, 23, 42, 0.88));
+        border: 1px solid rgba(56, 189, 248, 0.22);
+        border-left: 4px solid #10b981;
+        padding: 12px 14px;
+        border-radius: 12px;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+    }
+    /* Colorful tab pills */
+    button[data-baseweb="tab"] {
+        background-color: rgba(30, 41, 59, 0.55) !important;
+        border-radius: 10px 10px 0 0 !important;
+        border: 1px solid rgba(148, 163, 184, 0.18) !important;
+        margin-right: 4px !important;
+        padding: 8px 14px !important;
+        color: #cbd5e1 !important;
+        font-weight: 600 !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        background: linear-gradient(90deg, rgba(16, 185, 129, 0.28), rgba(6, 182, 212, 0.28)) !important;
+        border-color: #10b981 !important;
+        color: #f8fafc !important;
+    }
+    .hero-banner {
+        background: linear-gradient(90deg, rgba(6, 78, 59, 0.65), rgba(15, 23, 42, 0.9), rgba(30, 58, 138, 0.55));
+        border: 1px solid rgba(16, 185, 129, 0.45);
+        border-radius: 14px;
+        padding: 16px 20px;
+        margin-bottom: 14px;
     }
     </style>
     """,
@@ -924,6 +960,246 @@ def quant_fund_manager_memo(df, mood_info, stock_news_score, var_metrics, boot_p
     }
 
 
+def compute_auto_entry_target(df, spot_price, var_metrics):
+    """Disciplined Fund Manager auto buy-entry target (pullback to EMA20 or 1D VaR dip)."""
+    if df is not None and not df.empty and "EMA20" in df.columns and pd.notna(df["EMA20"].iloc[-1]):
+        ema20 = float(df["EMA20"].iloc[-1])
+        if 0 < ema20 < spot_price:
+            return round(max(ema20, spot_price * 0.96), 2)
+    dip_pct = max(0.012, min(0.04, var_metrics.get("var95_1d_pct", 2.0) / 150.0))
+    return round(spot_price * (1.0 - dip_pct), 2)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def scan_top_buy_recommendations(live_df, mood_score, advancers, decliners, portfolio_npr, candidate_symbols):
+    """Analyze NEPSE stocks using full quant history where available, else live market breadth & liquidity."""
+    mood_stub = {
+        "score": mood_score,
+        "advancers": advancers,
+        "decliners": decliners,
+        "label": "Market",
+        "unchanged": 0,
+        "ad_ratio": 1.0,
+        "news_avg": 0.0,
+    }
+    live_map = {}
+    max_turn = 1.0
+    if live_df is not None and not live_df.empty:
+        max_turn = max(1.0, float(live_df["Turnover"].max()))
+        for _, lr in live_df.iterrows():
+            live_map[str(lr["Symbol"]).upper().strip()] = lr
+
+    # Prioritize core watchlist + top liquid live symbols (cap at 30 for responsive scans)
+    ordered_syms = list(dict.fromkeys(list(candidate_symbols)))[:30]
+    rows = []
+
+    for sym in ordered_syms:
+        lr = live_map.get(sym)
+        hist_df, _ = fetch_nepse_history(sym)
+
+        if not hist_df.empty and len(hist_df) >= 30:
+            if lr is not None and pd.notna(lr["LTP"]):
+                today_ts = pd.Timestamp(datetime.date.today())
+                if hist_df.index.max() < today_ts:
+                    ltp_v = float(lr["LTP"])
+                    bar = pd.DataFrame(
+                        {
+                            "Open": [float(lr["Open"]) if pd.notna(lr["Open"]) else ltp_v],
+                            "High": [float(lr["High"]) if pd.notna(lr["High"]) else ltp_v],
+                            "Low": [float(lr["Low"]) if pd.notna(lr["Low"]) else ltp_v],
+                            "Close": [ltp_v],
+                            "Volume": [float(lr["Volume"]) if pd.notna(lr["Volume"]) else 0.0],
+                        },
+                        index=[today_ts],
+                    )
+                    hist_df = pd.concat([hist_df, bar])
+
+            ind_df = add_indicators(hist_df)
+            spot = float(ind_df["Close"].iloc[-1])
+            vm = compute_var_metrics(ind_df, portfolio_value=float(portfolio_npr))
+            boot = run_vol_scaled_block_bootstrap(spot, ind_df["Log_Return"], days=30, simulations=1000, block_size=5, fixed_seed=True)
+            memo = quant_fund_manager_memo(ind_df, mood_stub, 0.0, vm, boot, float(portfolio_npr))
+            entry_p = compute_auto_entry_target(ind_df, spot, vm)
+            rows.append(
+                {
+                    "Symbol": sym,
+                    "Name": str(lr["Name"]) if lr is not None else STOCKS.get(sym, sym),
+                    "Live LTP": round(spot, 2),
+                    "Day %": round(float(lr["Change %"]), 2) if lr is not None and pd.notna(lr["Change %"]) else 0.0,
+                    "Composite Score": memo["composite"],
+                    "Call": memo["short_call"],
+                    "Auto Buy Target": entry_p,
+                    "Auto Sell Target": round(memo["target_price"], 2),
+                    "Stop-Loss": round(memo["stop_loss"], 2),
+                    "1D VaR (95%)": f"-{vm['var95_1d_pct']:.2f}%",
+                    "Sharpe": round(vm["sharpe"], 2),
+                    "Basis": "Full Quant + History",
+                }
+            )
+        elif lr is not None and pd.notna(lr["LTP"]):
+            ltp = float(lr["LTP"])
+            chg = float(lr["Change %"]) if pd.notna(lr["Change %"]) else 0.0
+            high = float(lr["High"]) if pd.notna(lr["High"]) and float(lr["High"]) > 0 else ltp
+            low = float(lr["Low"]) if pd.notna(lr["Low"]) and float(lr["Low"]) > 0 else ltp
+            turn = float(lr["Turnover"]) if pd.notna(lr["Turnover"]) else 0.0
+
+            intraday_pos = (ltp - low) / max(0.01, high - low) if high > low else 0.5
+            liq_score = min(1.0, np.log1p(turn) / max(1.0, np.log1p(max_turn)))
+            # Balanced momentum score: steady positive gain (0.5% to 6%) + strong close near high + liquidity
+            mom_pts = 18.0 if 0.5 <= chg <= 6.0 else (10.0 if chg > 6.0 else (5.0 if chg >= -1.0 else -12.0))
+            live_score = round(
+                max(0.0, min(100.0, 0.45 * (45.0 + mom_pts + intraday_pos * 18.0) + 0.35 * (45.0 + liq_score * 45.0) + 0.20 * mood_score)),
+                1,
+            )
+            call = "PURCHASE" if live_score >= 58 else ("HOLD" if live_score >= 44 else "SALE")
+            rows.append(
+                {
+                    "Symbol": sym,
+                    "Name": str(lr["Name"]),
+                    "Live LTP": round(ltp, 2),
+                    "Day %": round(chg, 2),
+                    "Composite Score": live_score,
+                    "Call": call,
+                    "Auto Buy Target": round(ltp * 0.985, 2),
+                    "Auto Sell Target": round(max(high, ltp * 1.08), 2),
+                    "Stop-Loss": round(min(low * 0.98, ltp * 0.94), 2),
+                    "1D VaR (95%)": "N/A (Live)",
+                    "Sharpe": np.nan,
+                    "Basis": "Live Market Flow",
+                }
+            )
+
+    if not rows:
+        return pd.DataFrame()
+
+    out = pd.DataFrame(rows)
+    out["_hist_prio"] = (out["Basis"] == "Full Quant + History").astype(int)
+    out = out.sort_values(by=["Composite Score", "_hist_prio"], ascending=[False, False]).drop(columns=["_hist_prio"]).reset_index(drop=True)
+    out.insert(0, "Rank", range(1, len(out) + 1))
+    return out
+
+
+def process_target_buy_orders(live_df):
+    """Auto-buy into My Portfolio when live NEPSE LTP hits any pending target buy rule."""
+    if "target_buy_orders" not in st.session_state or live_df is None or live_df.empty:
+        return []
+    if "portfolio_holdings" not in st.session_state:
+        st.session_state.portfolio_holdings = {}
+
+    live_map = {str(r["Symbol"]).upper().strip(): r for _, r in live_df.iterrows()}
+    executed_now = []
+    for order in st.session_state.target_buy_orders:
+        if order.get("Status") != "Pending":
+            continue
+        sym = order["Symbol"]
+        lr = live_map.get(sym)
+        if lr is None or pd.isna(lr["LTP"]):
+            continue
+        ltp = float(lr["LTP"])
+        target = float(order["Target_Price"])
+        trig = order.get("Trigger", "<= Target (Dip Buy)")
+        hit = (ltp <= target) if trig.startswith("<=") else (ltp >= target)
+        if hit and target > 0:
+            qty = int(order["Qty"])
+            existing = st.session_state.portfolio_holdings.get(sym)
+            if existing:
+                old_q = int(existing["Qty"])
+                old_bp = float(existing["Buy_Price"])
+                new_q = old_q + qty
+                new_bp = ((old_q * old_bp) + (qty * ltp)) / new_q if old_bp > 0 else ltp
+                existing["Qty"] = new_q
+                existing["Buy_Price"] = round(new_bp, 2)
+            else:
+                st.session_state.portfolio_holdings[sym] = {
+                    "Qty": qty,
+                    "Buy_Price": round(ltp, 2),
+                    "Target_Mode": "Auto (Fund Manager)",
+                    "Sell_Target": 0.0,
+                    "Stop_Loss": 0.0,
+                }
+            order["Status"] = "Executed"
+            order["Fill_Price"] = round(ltp, 2)
+            order["Filled_At"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+            executed_now.append(order)
+    return executed_now
+
+
+def evaluate_portfolio_sell_alerts(holdings, live_df, mood_info, portfolio_npr):
+    """Evaluate every holding in My Portfolio for Fund Manager Sell Signals, Target Hit, or Stop-Loss Hit."""
+    if not holdings:
+        return [], pd.DataFrame()
+    live_map = {str(r["Symbol"]).upper().strip(): r for _, r in live_df.iterrows()} if (live_df is not None and not live_df.empty) else {}
+    alerts = []
+    monitor_rows = []
+
+    for sym, info in holdings.items():
+        qty = int(info.get("Qty", 0))
+        buy_p = float(info.get("Buy_Price", 0.0))
+        mode = info.get("Target_Mode", "Auto (Fund Manager)")
+        manual_sell = float(info.get("Sell_Target", 0.0))
+        manual_stop = float(info.get("Stop_Loss", 0.0))
+
+        lr = live_map.get(sym)
+        ltp = float(lr["LTP"]) if (lr is not None and pd.notna(lr["LTP"])) else buy_p
+
+        # Compute Fund Manager auto target/stop & quant rating when history exists
+        auto_sell = round((buy_p if buy_p > 0 else ltp) * 1.10, 2) if (buy_p > 0 or ltp > 0) else 0.0
+        auto_stop = round((buy_p if buy_p > 0 else ltp) * 0.94, 2) if (buy_p > 0 or ltp > 0) else 0.0
+        fm_call = "HOLD"
+        fm_score = np.nan
+
+        hist_df, _ = fetch_nepse_history(sym)
+        if not hist_df.empty and len(hist_df) >= 20:
+            ind = add_indicators(hist_df)
+            vm = compute_var_metrics(ind, portfolio_value=float(portfolio_npr))
+            boot = run_vol_scaled_block_bootstrap(float(ind["Close"].iloc[-1]), ind["Log_Return"], days=30, simulations=500, block_size=5, fixed_seed=True)
+            memo = quant_fund_manager_memo(ind, mood_info, 0.0, vm, boot, float(portfolio_npr))
+            auto_sell = round(memo["target_price"], 2)
+            auto_stop = round(memo["stop_loss"], 2)
+            fm_call = memo["short_call"]
+            fm_score = memo["composite"]
+
+        active_sell = manual_sell if (mode == "Manual" and manual_sell > 0) else auto_sell
+        active_stop = manual_stop if (mode == "Manual" and manual_stop > 0) else auto_stop
+        unreal_pnl = (ltp - buy_p) * qty if (buy_p > 0 and ltp > 0) else 0.0
+
+        reasons = []
+        if ltp > 0 and active_sell > 0 and ltp >= active_sell:
+            reasons.append(f"🎯 Take-Profit Target Hit (LTP {ltp:,.2f} ≥ {active_sell:,.2f})")
+        if ltp > 0 and active_stop > 0 and ltp <= active_stop:
+            reasons.append(f"🛑 Stop-Loss Hit (LTP {ltp:,.2f} ≤ {active_stop:,.2f})")
+        if fm_call == "SALE":
+            reasons.append(f"📉 Fund Manager Quant Downgrade to SALE (Score {fm_score}/100)")
+
+        status = "SELL ALERT 🔴" if reasons else "HOLD / OK 🟢"
+        monitor_rows.append(
+            {
+                "Symbol": sym,
+                "Qty": qty,
+                "Live LTP": round(ltp, 2),
+                "Target Mode": mode,
+                "Sell Target": round(active_sell, 2),
+                "Stop-Loss": round(active_stop, 2),
+                "FM Call": fm_call,
+                "Status": status,
+            }
+        )
+        if reasons:
+            alerts.append(
+                {
+                    "Symbol": sym,
+                    "Qty": qty,
+                    "Live LTP": round(ltp, 2),
+                    "Sell Target": round(active_sell, 2),
+                    "Stop-Loss": round(active_stop, 2),
+                    "Unrealized P&L": round(unreal_pnl, 2),
+                    "Reason": " | ".join(reasons),
+                }
+            )
+
+    return alerts, pd.DataFrame(monitor_rows)
+
+
 # ---------- 7. TRADINGVIEW-STYLE CHART ----------
 def build_tradingview_chart(df, symbol, show_bb=True, lower_pane="RSI"):
     fig = make_subplots(
@@ -1030,6 +1306,7 @@ portfolio_npr = st.sidebar.number_input("Fund Capital / VaR Base (NPR)", min_val
 if st.sidebar.button("🔄 Refresh Live Market & Data"):
     st.cache_data.clear()
     st.session_state.pop("notified_unusual", None)
+    st.session_state.pop("notified_sell_alerts", None)
     st.rerun()
 
 unusual_df = detect_unusual_movements(live_df, pct_thresh=pct_threshold, vol_mult=vol_mult)
@@ -1087,14 +1364,58 @@ last_price = float(df["Close"].iloc[-1])
 prev_price = float(df["Close"].iloc[-2]) if len(df) > 1 else last_price
 day_change_pct = ((last_price - prev_price) / prev_price) * 100.0 if prev_price else 0.0
 
-# ---------- 9. TOP HEADER & AUTO UNUSUAL MOVEMENT ALERT ----------
-st.title(f"🇳🇵 NEPSE Quant Fund Terminal — {selected_symbol}")
-meta_parts = [f"**{company_name}**", f"Trend: **{simple_trend(df)}**", f"Live Feed: `{live_source}`", f"History: `{history_source}`"]
+# ---------- 9. TOP HEADER, AUTO-BUY ENGINE & STARTUP NOTIFICATIONS ----------
+if "portfolio_holdings" not in st.session_state:
+    st.session_state.portfolio_holdings = {}
+if "target_buy_orders" not in st.session_state:
+    st.session_state.target_buy_orders = []
+
+auto_buys_executed = process_target_buy_orders(live_df)
+
+st.markdown(
+    f"""
+    <div class="hero-banner">
+        <h2 style="margin:0; color:#f8fafc;">🇳🇵 NEPSE Quant Fund Terminal — <span style="color:#34d399;">{selected_symbol}</span></h2>
+        <p style="margin:4px 0 0 0; color:#cbd5e1;">
+            <b>{company_name}</b> &nbsp;|&nbsp; Trend: <b>{simple_trend(df)}</b> &nbsp;|&nbsp;
+            Live Feed: <code>{live_source}</code> &nbsp;|&nbsp; History: <code>{history_source}</code>
+        </p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 if index_info.get("index"):
     idx_chg = index_info.get("pct_change")
     idx_str = f"NEPSE Index: **{index_info['index']:.2f}** ({idx_chg:+.2f}%)" if idx_chg is not None else f"NEPSE Index: **{index_info['index']:.2f}**"
-    meta_parts.append(idx_str)
-st.markdown(" | ".join(meta_parts))
+    st.markdown(idx_str)
+
+# Shared calculations for Quant Fund Manager, News, and Portfolio
+market_news = get_news("NEPSE stock market Nepal")
+stock_news = get_news(f"{selected_symbol} NEPSE share price")
+mood_info = compute_market_mood(live_df, index_info, market_news)
+var_metrics = compute_var_metrics(df, portfolio_value=float(portfolio_npr))
+baseline_boot = run_vol_scaled_block_bootstrap(
+    last_price, df["Log_Return"], days=30, simulations=2000, block_size=5, fixed_seed=True
+)
+stock_news_avg = sum(n["score"] for n in stock_news) / len(stock_news) if stock_news else 0.0
+fund_memo = quant_fund_manager_memo(df, mood_info, stock_news_avg, var_metrics, baseline_boot, float(portfolio_npr))
+sell_alerts, portfolio_monitor_df = evaluate_portfolio_sell_alerts(
+    st.session_state.portfolio_holdings, live_df, mood_info, float(portfolio_npr)
+)
+
+for ab in auto_buys_executed:
+    st.toast(f"🟢 AUTO-BUY EXECUTED: {ab['Qty']} {ab['Symbol']} @ NPR {ab['Fill_Price']:,.2f}", icon="✅")
+    st.success(
+        f"🟢 **AUTO-BUY TARGET HIT & EXECUTED:** Bought **{ab['Qty']} shares** of **{ab['Symbol']}** "
+        f"at **NPR {ab['Fill_Price']:,.2f}** (Target: {ab['Target_Price']:,.2f} [{ab['Mode']}]) into My Portfolio!"
+    )
+
+if sell_alerts:
+    sell_syms = ", ".join(a["Symbol"] for a in sell_alerts)
+    if "notified_sell_alerts" not in st.session_state:
+        st.toast(f"🔴 FUND MANAGER SELL ALERT: {sell_syms}", icon="🔴")
+        st.session_state["notified_sell_alerts"] = True
+    st.error(f"🔴 **FUND MANAGER SELL ALERT ({len(sell_alerts)} holding(s)):** {sell_syms} — Check **Quant Fund Manager** or **My Portfolio** tab for details.")
 
 if not unusual_df.empty:
     top_preview = ", ".join(
@@ -1111,17 +1432,6 @@ elif not live_df.empty:
     st.info(f"✅ Live market scanned ({len(live_df)} stocks): No unusual moves above ±{pct_threshold:.1f}% or {vol_mult:.1f}x median volume.")
 else:
     st.warning("⚠️ Live NEPSE feed unavailable right now (nepalstock.com may block cloud IPs or market is offline).")
-
-# Shared calculations for Quant Fund Manager, News, and Portfolio
-market_news = get_news("NEPSE stock market Nepal")
-stock_news = get_news(f"{selected_symbol} NEPSE share price")
-mood_info = compute_market_mood(live_df, index_info, market_news)
-var_metrics = compute_var_metrics(df, portfolio_value=float(portfolio_npr))
-baseline_boot = run_vol_scaled_block_bootstrap(
-    last_price, df["Log_Return"], days=30, simulations=2000, block_size=5, fixed_seed=True
-)
-stock_news_avg = sum(n["score"] for n in stock_news) / len(stock_news) if stock_news else 0.0
-fund_memo = quant_fund_manager_memo(df, mood_info, stock_news_avg, var_metrics, baseline_boot, float(portfolio_npr))
 
 # ---------- 10. TABS ----------
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs(
@@ -1172,14 +1482,19 @@ with tab1:
         st.info("Live market table unavailable right now. Click Refresh or check again during NEPSE hours.")
 
 with tab2:
-    st.subheader("💼 My Portfolio — Live NEPSE Auto-Valuation")
+    st.subheader("💼 My Portfolio — Live NEPSE Auto-Valuation & Target Buy/Sell Automation")
     st.caption(
-        "Enter your NEPSE stock quantities and buy prices manually. Market value, daily change, and P&L "
-        "automatically update whenever live NEPSE data refreshes. Export CSV/Excel regularly to back up your holdings."
+        "Enter your quantities manually (prices update automatically with live NEPSE data), or set Target Buy Orders "
+        "(Auto by Fund Manager or Manual) that automatically purchase into your portfolio when live LTP hits your target."
     )
 
-    if "portfolio_holdings" not in st.session_state:
-        st.session_state.portfolio_holdings = {}
+    if sell_alerts:
+        st.markdown("#### 🔔 Active Portfolio Sell Notifications")
+        for sa in sell_alerts:
+            st.error(
+                f"🔴 **SELL ALERT — {sa['Symbol']}** ({sa['Qty']} shares @ Live LTP {sa['Live LTP']:,.2f}) | "
+                f"{sa['Reason']} | P&L: NPR {sa['Unrealized P&L']:+,.2f}"
+            )
 
     p_col1, p_col2 = st.columns([1, 2])
     with p_col1:
@@ -1189,13 +1504,64 @@ with tab2:
             h_sym_custom = st.text_input("Or Type Symbol", "")
             h_qty = st.number_input("Quantity (Shares)", min_value=1, value=100, step=10)
             h_buy = st.number_input("Avg Buy Price (NPR, 0 if unknown)", min_value=0.0, value=0.0, step=10.0)
+            h_tmode = st.radio("Sell Target & Stop-Loss Mode", ["Auto (Fund Manager)", "Manual"], horizontal=True)
+            h_sell_target = st.number_input("Manual Sell Target (NPR, if Manual)", min_value=0.0, value=0.0, step=10.0)
+            h_stop_loss = st.number_input("Manual Stop-Loss (NPR, if Manual)", min_value=0.0, value=0.0, step=10.0)
             if st.form_submit_button("💾 Save Holding"):
                 sym_key = h_sym_custom.upper().strip() if h_sym_custom.strip() else h_sym_select
                 st.session_state.portfolio_holdings[sym_key] = {
                     "Qty": int(h_qty),
                     "Buy_Price": float(h_buy),
+                    "Target_Mode": h_tmode,
+                    "Sell_Target": float(h_sell_target),
+                    "Stop_Loss": float(h_stop_loss),
                 }
-                st.success(f"Updated {sym_key}: {int(h_qty)} shares.")
+                st.success(f"Saved {sym_key}: {int(h_qty)} shares ({h_tmode}).")
+                st.rerun()
+
+        with st.form("add_target_buy_form", clear_on_submit=False):
+            st.markdown("#### 🎯 Auto-Buy Target Order")
+            tb_sym = st.selectbox("Target Stock", all_symbols, index=all_symbols.index(selected_symbol) if selected_symbol in all_symbols else 0, key="tb_sym")
+            tb_custom = st.text_input("Or Type Target Symbol", "", key="tb_custom")
+            tb_qty = st.number_input("Buy Quantity When Hit", min_value=1, value=50, step=10, key="tb_qty")
+            tb_mode = st.radio("Target Price Source", ["Auto (Fund Manager)", "Manual (Set by Myself)"], horizontal=True, key="tb_mode")
+            tb_trigger = st.selectbox("Trigger Condition", ["<= Target (Dip Buy)", ">= Target (Breakout)"], key="tb_trig")
+            tb_manual_price = st.number_input("Manual Buy Target Price (NPR)", min_value=0.0, value=round(last_price * 0.98, 2), step=5.0, key="tb_man")
+            if st.form_submit_button("🎯 Arm Auto-Buy Target"):
+                t_sym = tb_custom.upper().strip() if tb_custom.strip() else tb_sym
+                if tb_mode == "Auto (Fund Manager)":
+                    # Compute from real history if available, else live LTP * 0.985
+                    h_df_t, _ = fetch_nepse_history(t_sym)
+                    live_match_t = live_df[live_df["Symbol"] == t_sym] if not live_df.empty else pd.DataFrame()
+                    spot_t = float(live_match_t["LTP"].iloc[0]) if not live_match_t.empty and pd.notna(live_match_t["LTP"].iloc[0]) else last_price
+                    if not h_df_t.empty and len(h_df_t) >= 20:
+                        ind_t = add_indicators(h_df_t)
+                        vm_t = compute_var_metrics(ind_t, float(portfolio_npr))
+                        target_p = compute_auto_entry_target(ind_t, float(ind_t["Close"].iloc[-1]), vm_t)
+                    else:
+                        target_p = round(spot_t * 0.985, 2)
+                else:
+                    target_p = float(tb_manual_price)
+
+                if target_p <= 0:
+                    st.error("Target price must be greater than 0.")
+                else:
+                    st.session_state.target_buy_orders.append(
+                        {
+                            "id": str(uuid.uuid4())[:8],
+                            "Symbol": t_sym,
+                            "Qty": int(tb_qty),
+                            "Mode": tb_mode,
+                            "Target_Price": round(target_p, 2),
+                            "Trigger": tb_trigger,
+                            "Status": "Pending",
+                            "Created": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                            "Filled_At": "",
+                            "Fill_Price": 0.0,
+                        }
+                    )
+                    st.success(f"Armed Auto-Buy for {t_sym}: {int(tb_qty)} shares at NPR {target_p:,.2f} ({tb_mode}).")
+                    st.rerun()
 
         uploaded_port = st.file_uploader("Restore Portfolio Backup (.csv / .xlsx)", type=["csv", "xlsx", "xls"], key="port_upload")
         if uploaded_port is not None:
@@ -1208,8 +1574,11 @@ with tab2:
                         s = str(pr["Symbol"]).upper().strip()
                         q = int(_to_float(pr["Qty"], 0))
                         bp = float(_to_float(pr.get("Buy_Price", pr.get("Avg Buy Price", 0.0)), 0.0))
+                        tm = str(pr.get("Target_Mode", "Auto (Fund Manager)"))
+                        st_p = float(_to_float(pr.get("Sell_Target", 0.0), 0.0))
+                        sl_p = float(_to_float(pr.get("Stop_Loss", 0.0), 0.0))
                         if s and q > 0:
-                            restored[s] = {"Qty": q, "Buy_Price": bp}
+                            restored[s] = {"Qty": q, "Buy_Price": bp, "Target_Mode": tm, "Sell_Target": st_p, "Stop_Loss": sl_p}
                     if restored:
                         st.session_state.portfolio_holdings.update(restored)
                         st.success(f"Loaded {len(restored)} holdings from {uploaded_port.name}.")
@@ -1220,7 +1589,7 @@ with tab2:
 
     with p_col2:
         if not st.session_state.portfolio_holdings:
-            st.info("Your portfolio is empty. Add a stock and quantity on the left to track live NEPSE valuation.")
+            st.info("Your portfolio is empty. Add a stock and quantity on the left, or arm an Auto-Buy Target Order.")
         else:
             live_lookup = {}
             if not live_df.empty:
@@ -1283,7 +1652,6 @@ with tab2:
 
             st.dataframe(port_df, use_container_width=True, hide_index=True)
 
-            # Remove holding & Download controls
             rc1, rc2, rc3 = st.columns(3)
             del_sym = rc1.selectbox("Remove Symbol", list(st.session_state.portfolio_holdings.keys()))
             if rc1.button("🗑️ Remove Selected"):
@@ -1291,7 +1659,17 @@ with tab2:
                 st.rerun()
 
             backup_df = pd.DataFrame(
-                [{"Symbol": k, "Qty": v["Qty"], "Buy_Price": v["Buy_Price"]} for k, v in st.session_state.portfolio_holdings.items()]
+                [
+                    {
+                        "Symbol": k,
+                        "Qty": v["Qty"],
+                        "Buy_Price": v["Buy_Price"],
+                        "Target_Mode": v.get("Target_Mode", "Auto (Fund Manager)"),
+                        "Sell_Target": v.get("Sell_Target", 0.0),
+                        "Stop_Loss": v.get("Stop_Loss", 0.0),
+                    }
+                    for k, v in st.session_state.portfolio_holdings.items()
+                ]
             )
             rc2.download_button(
                 "⬇️ Export Portfolio CSV",
@@ -1308,22 +1686,28 @@ with tab2:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
-            # Visuals: Allocation & P&L
             if total_val > 0:
                 vc1, vc2 = st.columns(2)
                 with vc1:
-                    fig_alloc = go.Figure(
-                        go.Pie(labels=port_df["Symbol"], values=port_df["Current Value (NPR)"], hole=0.45)
-                    )
-                    fig_alloc.update_layout(template="plotly_dark", height=320, title="Portfolio Allocation by Live Value")
+                    fig_alloc = go.Figure(go.Pie(labels=port_df["Symbol"], values=port_df["Current Value (NPR)"], hole=0.45))
+                    fig_alloc.update_layout(template="plotly_dark", paper_bgcolor="#0f172a", height=320, title="Portfolio Allocation by Live Value")
                     st.plotly_chart(fig_alloc, use_container_width=True)
                 with vc2:
                     pnl_colors = np.where(port_df["Total P&L (NPR)"] >= 0, "#10b981", "#ef4444")
-                    fig_pnl = go.Figure(
-                        go.Bar(x=port_df["Symbol"], y=port_df["Total P&L (NPR)"], marker_color=pnl_colors)
-                    )
-                    fig_pnl.update_layout(template="plotly_dark", height=320, title="Unrealized P&L by Stock (NPR)")
+                    fig_pnl = go.Figure(go.Bar(x=port_df["Symbol"], y=port_df["Total P&L (NPR)"], marker_color=pnl_colors))
+                    fig_pnl.update_layout(template="plotly_dark", paper_bgcolor="#0f172a", plot_bgcolor="#0f172a", height=320, title="Unrealized P&L by Stock (NPR)")
                     st.plotly_chart(fig_pnl, use_container_width=True)
+
+        st.markdown("---")
+        st.markdown("#### 🎯 Auto-Buy Target Watchlist Orders")
+        if not st.session_state.target_buy_orders:
+            st.info("No Target Buy Orders armed yet. Arm one on the left or from the Top 5 Recommendations under Quant Fund Manager.")
+        else:
+            tb_df = pd.DataFrame(st.session_state.target_buy_orders)
+            st.dataframe(tb_df[["Symbol", "Qty", "Mode", "Trigger", "Target_Price", "Status", "Fill_Price", "Filled_At"]], use_container_width=True, hide_index=True)
+            if st.button("🧹 Clear Executed / All Target Buy Orders"):
+                st.session_state.target_buy_orders = []
+                st.rerun()
 
 with tab3:
     st.subheader("🚨 Unusual Movement Screener & Notification Center")
@@ -1418,7 +1802,14 @@ with tab5:
     block_size = bc3.slider("Block Length (Days)", 2, 10, 5)
     fixed_seed = bc4.checkbox("Reproducible Seed", value=False)
 
-    scenario_name = st.selectbox("Select Active Scenario to Plot", list(STRESS_SCENARIOS.keys()))
+    sc_col1, sc_col2 = st.columns([2, 1])
+    scenario_name = sc_col1.selectbox("Select Active Scenario to Plot", list(STRESS_SCENARIOS.keys()))
+    manual_target_price = sc_col2.number_input(
+        "🎯 Enter Your Manual Target Price (NPR)",
+        min_value=0.01,
+        value=round(last_price * 1.05, 2),
+        step=5.0,
+    )
     sc_cfg = STRESS_SCENARIOS[scenario_name]
     st.info(f"**Active Model:** {sc_cfg['description']}")
 
@@ -1437,6 +1828,19 @@ with tab5:
     prob_up = float((final_prices > last_price).mean() * 100.0)
     prob_down = 100.0 - prob_up
 
+    # Manual Target Price Achievement Probabilities
+    is_upside_target = manual_target_price >= last_price
+    if is_upside_target:
+        prob_hit_any = float((paths[:, 1:].max(axis=1) >= manual_target_price).mean() * 100.0)
+        prob_end_hit = float((final_prices >= manual_target_price).mean() * 100.0)
+        dir_label = f"≥ NPR {manual_target_price:,.2f} (Upside)"
+    else:
+        prob_hit_any = float((paths[:, 1:].min(axis=1) <= manual_target_price).mean() * 100.0)
+        prob_end_hit = float((final_prices <= manual_target_price).mean() * 100.0)
+        dir_label = f"≤ NPR {manual_target_price:,.2f} (Downside)"
+    prob_not_hit_any = 100.0 - prob_hit_any
+    prob_not_end_hit = 100.0 - prob_end_hit
+
     m1, m2, m3, m4, m5, m6 = st.columns(6)
     m1.metric("Current Price", f"{last_price:,.2f}")
     m2.metric("🟢 Probability Up", f"{prob_up:.1f}%")
@@ -1444,6 +1848,13 @@ with tab5:
     m4.metric(f"Median (Day {days})", f"{np.median(final_prices):,.2f}")
     m5.metric("95th %ile (Upside)", f"{np.percentile(final_prices, 95):,.2f}")
     m6.metric("5th %ile (Stress Tail)", f"{np.percentile(final_prices, 5):,.2f}")
+
+    st.markdown(f"#### 🎯 Manual Target Probability Analysis (`{dir_label}` within {days} Days)")
+    tp1, tp2, tp3, tp4 = st.columns(4)
+    tp1.metric("🟢 Achieve Target (Anytime)", f"{prob_hit_any:.1f}%")
+    tp2.metric("🔴 NOT Achieve (Anytime)", f"{prob_not_hit_any:.1f}%")
+    tp3.metric(f"🟢 Finish at Target (Day {days})", f"{prob_end_hit:.1f}%")
+    tp4.metric(f"🔴 NOT Finish at Target (Day {days})", f"{prob_not_end_hit:.1f}%")
 
     # Harmonious Emerald / Crimson / Gold / Violet / Cyan fan chart
     fig_boot = go.Figure()
@@ -1478,6 +1889,7 @@ with tab5:
     fig_boot.add_trace(go.Scatter(x=x_days, y=p05_curve, mode="lines", name="5th %ile (Downside)", line=dict(color="#ef4444", width=2.5, dash="dash")))
     fig_boot.add_trace(go.Scatter(x=x_days, y=p01_curve, mode="lines", name="1st %ile (Extreme Tail)", line=dict(color="#a855f7", width=2.0, dash="dashdot")))
     fig_boot.add_hline(y=last_price, line_dash="dot", line_color="#38bdf8", annotation_text="Spot Price")
+    fig_boot.add_hline(y=manual_target_price, line_dash="dash", line_color="#fde047", annotation_text=f"Manual Target: {manual_target_price:,.2f}")
 
     fig_boot.update_layout(
         template="plotly_dark",
@@ -1494,6 +1906,7 @@ with tab5:
     fig_term.add_trace(go.Histogram(x=final_prices[final_prices >= last_price], name=f"Up ({prob_up:.1f}%)", marker_color="#10b981", opacity=0.82))
     fig_term.add_trace(go.Histogram(x=final_prices[final_prices < last_price], name=f"Down ({prob_down:.1f}%)", marker_color="#ef4444", opacity=0.82))
     fig_term.add_vline(x=last_price, line_dash="dot", line_color="#38bdf8")
+    fig_term.add_vline(x=manual_target_price, line_dash="dash", line_color="#fde047", annotation_text="Manual Target")
     fig_term.update_layout(
         template="plotly_dark", paper_bgcolor="#0f172a", plot_bgcolor="#0f172a",
         barmode="overlay", height=300,
@@ -1555,6 +1968,78 @@ with tab6:
     st.markdown("### 🧠 Fund Manager Research Rationale")
     for line in fund_memo["rationale"]:
         st.write(line)
+
+    # --- Fund Manager Portfolio Sell Notifications ---
+    st.markdown("---")
+    st.markdown("### 🔔 Fund Manager Sell Notifications & Portfolio Target Monitor")
+    if not st.session_state.portfolio_holdings:
+        st.info("Add stocks in **My Portfolio** to receive live Fund Manager Sell Alerts and Auto/Manual Target monitoring here.")
+    else:
+        if sell_alerts:
+            for sa in sell_alerts:
+                st.error(
+                    f"🔴 **SELL NOTIFICATION — {sa['Symbol']}** ({sa['Qty']} shares @ Live LTP {sa['Live LTP']:,.2f}) | "
+                    f"{sa['Reason']} | Unrealized P&L: NPR {sa['Unrealized P&L']:+,.2f}"
+                )
+        else:
+            st.success("🟢 No active Fund Manager Sell Alerts across your current portfolio holdings.")
+        if not portfolio_monitor_df.empty:
+            st.dataframe(portfolio_monitor_df, use_container_width=True, hide_index=True)
+
+    # --- Top 5 Fund Manager Buy Recommendations ---
+    st.markdown("---")
+    st.markdown("### 🏆 Top 5 Stock Buy Recommendations (Fund Manager Full-Market Scan)")
+    st.caption(
+        "Analyzes NEPSE core watchlist & top liquid stocks across Trend, Momentum, VaR, Sharpe, Block Bootstrap tail risk, "
+        "and live Market Mood. Auto Buy Target is set by the Fund Manager if you arm it without a manual override."
+    )
+    cand_list = list(STOCKS.keys())
+    if not live_df.empty and "Turnover" in live_df.columns:
+        top_liquid = live_df.sort_values("Turnover", ascending=False)["Symbol"].head(15).tolist()
+        cand_list = list(dict.fromkeys(cand_list + top_liquid))
+
+    if st.button("🔍 Refresh Top 5 Buy Scan Now"):
+        scan_top_buy_recommendations.clear()
+
+    with st.spinner("Scanning NEPSE stocks for Top 5 Buy opportunities..."):
+        ranked_df = scan_top_buy_recommendations(
+            live_df,
+            mood_info["score"],
+            mood_info["advancers"],
+            mood_info["decliners"],
+            float(portfolio_npr),
+            tuple(cand_list),
+        )
+
+    if ranked_df.empty:
+        st.warning("Unable to rank stocks right now (live NEPSE feed and historical endpoints unavailable).")
+    else:
+        top5_df = ranked_df.head(5)
+        st.dataframe(top5_df, use_container_width=True, hide_index=True)
+
+        arm_c1, arm_c2, arm_c3 = st.columns([1, 1, 1])
+        pick_top = arm_c1.selectbox("Select Recommended Stock to Auto-Buy Watch", top5_df["Symbol"].tolist())
+        pick_qty = arm_c2.number_input("Watch Qty", min_value=1, value=50, step=10, key="top5_qty")
+        if arm_c3.button("🎯 Arm Auto-Buy (Fund Manager Target)"):
+            row_sel = top5_df[top5_df["Symbol"] == pick_top].iloc[0]
+            st.session_state.target_buy_orders.append(
+                {
+                    "id": str(uuid.uuid4())[:8],
+                    "Symbol": pick_top,
+                    "Qty": int(pick_qty),
+                    "Mode": "Auto (Fund Manager)",
+                    "Target_Price": float(row_sel["Auto Buy Target"]),
+                    "Trigger": "<= Target (Dip Buy)",
+                    "Status": "Pending",
+                    "Created": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "Filled_At": "",
+                    "Fill_Price": 0.0,
+                }
+            )
+            st.success(
+                f"Armed Auto-Buy for {pick_top}: {int(pick_qty)} shares when Live LTP ≤ NPR {float(row_sel['Auto Buy Target']):,.2f}."
+            )
+            st.rerun()
 
     st.caption(
         "Quantitative fund management model for educational & research purposes only — not regulated investment advice."
