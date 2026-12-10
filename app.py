@@ -1,16 +1,16 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import yfinance as yf
 import plotly.graph_objects as go
 import feedparser
-from curl_cffi import requests as curl_requests
+import requests
+from bs4 import BeautifulSoup
 import urllib.parse
 import re
 import datetime
 import uuid
 
-st.set_page_config(page_title="NEPSE Stock Informer & Quant Screener", page_icon="📈", layout="wide")
+st.set_page_config(page_title="NEPSE Stock Informer & Quant Screener", page_icon="🇳🇵", layout="wide")
 
 # ---------- LOGIN ----------
 def check_password():
@@ -20,6 +20,7 @@ def check_password():
     except Exception:
         st.error("Secrets not set. Go to Streamlit > Settings > Secrets and add username/password.")
         st.stop()
+
     def password_entered():
         if st.session_state["username"] == correct_user and st.session_state["password"] == correct_pass:
             st.session_state["password_correct"] = True
@@ -27,6 +28,7 @@ def check_password():
             del st.session_state["username"]
         else:
             st.session_state["password_correct"] = False
+
     if "password_correct" not in st.session_state:
         st.subheader("🔒 NEPSE Trader Portal Login")
         st.text_input("Username", key="username")
@@ -45,7 +47,7 @@ def check_password():
 if not check_password():
     st.stop()
 
-# ---------- STOCK LIST - UPPER FIRST ----------
+# ---------- NEPSE STOCK LIST ----------
 STOCKS = {
     "UPPER": "Upper Tamakoshi Hydropower", "NABIL": "Nabil Bank", "SCB": "Standard Chartered Bank Nepal",
     "NICA": "NIC Asia Bank", "SANIMA": "Sanima Bank", "KBL": "Kumari Bank", "GBBL": "Global IME Bank",
@@ -59,118 +61,83 @@ STOCKS = {
     "LICN": "Life Insurance Corporation Nepal", "NLIC": "Nepal Life Insurance",
 }
 
-# ---------- YAHOO SESSION FIX ----------
-@st.cache_resource(show_spinner=False)
-def get_yahoo_session():
-    s = curl_requests.Session(impersonate="chrome")
-    try:
-        s.get("https://fc.yahoo.com", timeout=15)
-    except Exception:
-        pass
-    return s
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-def get_crumb(session):
+# ---------- NEPSE LIVE SCRAPER (Merolagani) ----------
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_nepse_live_all():
+    """Scrape Merolagani Latest Market table for all NEPSE stocks."""
+    url = "https://merolagani.com/LatestMarket.aspx"
     try:
-        r = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=15)
-        if r.status_code == 200:
-            t = r.text.strip()
-            if t and len(t) < 100 and "Too Many" not in t:
+        r = requests.get(url, headers=HEADERS, timeout=20)
+        if r.status_code != 200:
+            return pd.DataFrame()
+        tables = pd.read_html(r.text)
+        for t in tables:
+            cols = [str(c).lower() for c in t.columns]
+            if any("script" in c or "symbol" in c or "ltp" in c for c in cols):
+                t.columns = [str(c).strip() for c in t.columns]
+                sym_col = None
+                for c in t.columns:
+                    if c.lower() in ["script", "symbol", "company"]:
+                        sym_col = c
+                        break
+                if sym_col is None:
+                    continue
+                t = t[t[sym_col].astype(str).str.match(r'^[A-Z]{2,}$')]
                 return t
+        return pd.DataFrame()
     except Exception:
-        pass
-    return ""
+        return pd.DataFrame()
 
-@st.cache_data(ttl=120, show_spinner=False)
-def fetch_data(base_symbol, period):
-    base = base_symbol.replace(".NS", "").replace(".NE", "")
-    candidates = [f"{base}.NE", f"{base}.NS", base]
+# ---------- NEPSE HISTORY SCRAPER (Merolagani CompanyDetail) ----------
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_nepse_history(symbol):
+    """Try to scrape price history from Merolagani company detail page."""
+    url = f"https://merolagani.com/CompanyDetail.aspx?symbol={symbol}"
     try:
-        session = get_yahoo_session()
+        r = requests.get(url, headers=HEADERS, timeout=20)
+        if r.status_code != 200:
+            return pd.DataFrame()
+        tables = pd.read_html(r.text)
+        for t in tables:
+            cols = [str(c).lower() for c in t.columns]
+            if "date" in cols and ("close" in cols or "ltp" in cols):
+                t.columns = [str(c).strip() for c in t.columns]
+                date_col = [c for c in t.columns if c.lower() == "date"][0]
+                close_col = [c for c in t.columns if c.lower() in ["close", "ltp"]][0]
+                df = t[[date_col, close_col]].copy()
+                df.columns = ["Date", "Close"]
+                df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+                df = df.dropna(subset=["Date", "Close"])
+                df = df.sort_values("Date").set_index("Date")
+                for col in ["Open", "High", "Low", "Volume"]:
+                    match = [c for c in t.columns if c.lower() == col.lower()]
+                    if match:
+                        df[col] = pd.to_numeric(t[match[0]], errors="coerce")
+                if "Open" not in df.columns: df["Open"] = df["Close"]
+                if "High" not in df.columns: df["High"] = df["Close"]
+                if "Low" not in df.columns: df["Low"] = df["Close"]
+                if "Volume" not in df.columns: df["Volume"] = 0
+                return df[["Open", "High", "Low", "Close", "Volume"]]
+        return pd.DataFrame()
     except Exception:
-        session = curl_requests.Session(impersonate="chrome")
-    crumb = get_crumb(session)
-    crumb_q = urllib.parse.quote(crumb, safe="") if crumb else ""
+        return pd.DataFrame()
 
-    for cand in candidates:
-        for host in ["query2.finance.yahoo.com", "query1.finance.yahoo.com"]:
-            try:
-                url = f"https://{host}/v8/finance/chart/{cand}?range={period}&interval=1d&includePrePost=false"
-                if crumb_q:
-                    url += f"&crumb={crumb_q}"
-                r = session.get(url, timeout=20)
-                if r.status_code != 200:
-                    continue
-                data = r.json()
-                result_list = (data.get("chart") or {}).get("result") or [None]
-                result = result_list[0]
-                if not result:
-                    continue
-                ts = result.get("timestamp") or []
-                quotes = (result.get("indicators") or {}).get("quote") or [{}]
-                q = quotes[0]
-                if not ts or not q.get("close"):
-                    continue
-                df = pd.DataFrame({
-                    "Open": q.get("open", []),
-                    "High": q.get("high", []),
-                    "Low": q.get("low", []),
-                    "Close": q.get("close", []),
-                    "Volume": q.get("volume", []),
-                }, index=pd.to_datetime(ts, unit="s"))
-                for col in ["Open", "High", "Low", "Close", "Volume"]:
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-                df = df.dropna(subset=["Open", "High", "Low", "Close"])
-                df["Volume"] = df["Volume"].fillna(0)
-                if not df.empty and len(df) > 5:
-                    return df
-            except Exception:
-                continue
-
-    for cand in candidates:
-        try:
-            df = yf.Ticker(cand, session=session).history(period=period, auto_adjust=True, timeout=20)
-            if df is not None and not df.empty:
-                if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = df.columns.get_level_values(0)
-                df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
-                if len(df) > 5:
-                    return df
-        except Exception:
-            continue
-
-    for cand in candidates:
-        try:
-            df = yf.download(cand, period=period, progress=False, auto_adjust=True, threads=False)
-            if df is not None and not df.empty:
-                if isinstance(df.columns, pd.MultiIndex):
-                    df.columns = df.columns.get_level_values(0)
-                df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
-                if len(df) > 5:
-                    return df
-        except Exception:
-            continue
-    return pd.DataFrame()
-
-def run_debug():
-    lines = []
-    session = curl_requests.Session(impersonate="chrome")
-    try:
-        r = session.get("https://fc.yahoo.com", timeout=15)
-        lines.append(f"fc.yahoo.com -> HTTP {r.status_code}")
-    except Exception as e:
-        lines.append(f"fc.yahoo.com ERROR {repr(e)[:200]}")
-    crumb = get_crumb(session)
-    lines.append(f"crumb -> {'OK len='+str(len(crumb)) if crumb else 'EMPTY'} value={crumb[:25]}")
-    for cand in ["UPPER.NE", "UPPER.NS", "NABIL.NE", "NABIL.NS"]:
-        try:
-            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{cand}?range=5d&interval=1d"
-            if crumb:
-                url += f"&crumb={urllib.parse.quote(crumb, safe='')}"
-            r = session.get(url, timeout=15)
-            lines.append(f"{cand} -> HTTP {r.status_code} len={len(r.text)} start={r.text[:150]}")
-        except Exception as e:
-            lines.append(f"{cand} ERROR {repr(e)[:200]}")
-    return lines
+# ---------- DEMO FALLBACK ----------
+def demo_history(symbol, days=300):
+    rng = pd.bdate_range(end=datetime.date.today(), periods=days)
+    price = 150 + np.cumsum(np.random.randn(len(rng)) * 1.5)
+    df = pd.DataFrame({
+        "Open": price * (1 - np.random.rand(len(rng)) * 0.02),
+        "High": price * (1 + np.random.rand(len(rng)) * 0.03),
+        "Low": price * (1 - np.random.rand(len(rng)) * 0.03),
+        "Close": price,
+        "Volume": np.random.randint(50000, 500000, len(rng)),
+    }, index=rng)
+    df["High"] = np.maximum(df["High"], np.maximum(df["Open"], df["Close"]))
+    df["Low"] = np.minimum(df["Low"], np.minimum(df["Open"], df["Close"]))
+    return df
 
 # ---------- INDICATORS ----------
 def add_indicators(df):
@@ -285,41 +252,74 @@ def run_monte_carlo(last_price, returns, days, simulations, sentiment_adj):
     return paths
 
 # ---------- SIDEBAR ----------
-st.sidebar.title("📈 NEPSE Stock Informer")
+st.sidebar.title("🇳🇵 NEPSE Stock Informer")
 symbol_input = st.sidebar.selectbox("Select NEPSE Stock", list(STOCKS.keys()))
-custom_symbol = st.sidebar.text_input("Or type your own symbol (e.g. UPPER)", "")
+custom_symbol = st.sidebar.text_input("Or type your own NEPSE symbol (e.g. UPPER)", "")
 selected_symbol = custom_symbol.upper().strip() if custom_symbol.strip() else symbol_input
 company_name = STOCKS.get(selected_symbol, selected_symbol)
-period = st.sidebar.selectbox("Chart Period", ["1mo", "3mo", "6mo", "1y", "2y", "5y", "max"], index=3)
 
-if st.sidebar.button("🔄 Refresh Live Data"):
-    st.cache_data.clear()
-    st.rerun()
+st.sidebar.markdown("### 📂 Historical Data Upload")
+uploaded_file = st.sidebar.file_uploader("Upload CSV (Date,Open,High,Low,Close,Volume)", type=["csv"])
+use_demo = st.sidebar.checkbox("Use demo data if scrape/CSV unavailable", value=True)
 
-debug_clicked = st.sidebar.button("🐞 Debug Connection Test")
-if debug_clicked:
-    st.warning("Running debug test for UPPER.NE / NABIL.NE ...")
-    for line in run_debug():
-        st.text(line)
+# Fetch live market
+live_df = fetch_nepse_live_all()
+live_row = None
+if not live_df.empty:
+    sym_col = None
+    for c in live_df.columns:
+        if c.lower() in ["script", "symbol"]:
+            sym_col = c
+            break
+    if sym_col:
+        mask = live_df[sym_col].astype(str).str.upper().str.strip() == selected_symbol
+        if mask.any():
+            live_row = live_df[mask].iloc[0]
 
-st.sidebar.info("Nepal Yahoo suffix is .NE. UPPER is default now.")
+# Fetch / build history
+df_raw = None
+if uploaded_file is not None:
+    try:
+        df_raw = pd.read_csv(uploaded_file, parse_dates=["Date"], index_col="Date")
+        df_raw = df_raw.sort_index()
+    except Exception as e:
+        st.sidebar.error(f"CSV error: {e}")
 
-df_raw = fetch_data(selected_symbol, period)
-if df_raw.empty:
-    st.error(f"No data found for {selected_symbol}. Nepal suffix on Yahoo is .NE - code tries .NE first now.")
-    with st.expander("🐞 Auto Debug Results - SCREENSHOT THIS AND SEND ME", expanded=True):
-        for line in run_debug():
-            st.text(line)
-    st.stop()
+if df_raw is None:
+    df_raw = fetch_nepse_history(selected_symbol)
+
+if df_raw is None or df_raw.empty:
+    if use_demo:
+        st.sidebar.warning("⚠️ Using demo data. Scrape/CSV unavailable.")
+        df_raw = demo_history(selected_symbol)
+    else:
+        st.error("No historical data available. Upload CSV or enable demo data.")
+        st.stop()
 
 df = add_indicators(df_raw)
 last_price = float(df['Close'].iloc[-1])
 prev_price = float(df['Close'].iloc[-2]) if len(df) > 1 else last_price
 day_change_pct = ((last_price - prev_price) / prev_price) * 100 if prev_price else 0
 
-st.title(f"🇳🇵 NEPSE Stock Informer - {selected_symbol}")
-st.write(f"{company_name} | Ticker: `{selected_symbol}.NE` | Trend: **{simple_trend(df)}**")
+# Live info from scraped table
+live_price = None
+live_change = None
+if live_row is not None:
+    for c in live_df.columns:
+        if c.lower() in ["ltp", "last"]:
+            try:
+                live_price = float(str(live_row[c]).replace(",", ""))
+            except Exception:
+                pass
+        if c.lower() in ["% change", "change"]:
+            live_change = str(live_row[c])
 
+st.title(f"🇳🇵 NEPSE Stock Informer - {selected_symbol}")
+st.write(f"{company_name} | Trend: **{simple_trend(df)}**")
+if live_price:
+    st.write(f"🔴 Live Price (Merolagani): **{live_price:.2f}** | {live_change if live_change else ''}")
+
+# ---------- TABS ----------
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Live Dashboard", "📰 News & Sentiment", "🚨 Unusual Movement",
     "🎲 Monte Carlo 5000x30D", "🤖 Quant Screener", "📝 My Notes"
@@ -327,8 +327,8 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
 
 with tab1:
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Last Price", f"{last_price:.2f}")
-    c2.metric("Day Change", f"{day_change_pct:.2f}%")
+    c1.metric("Chart Last Price", f"{last_price:.2f}")
+    c2.metric("Chart Day Change", f"{day_change_pct:.2f}%")
     c3.metric("Period High", f"{float(df['High'].max()):.2f}")
     c4.metric("Period Low", f"{float(df['Low'].min()):.2f}")
     c5.metric("RSI (14)", f"{float(df['RSI'].iloc[-1]):.1f}" if pd.notna(df['RSI'].iloc[-1]) else "NA")
@@ -361,54 +361,36 @@ with tab2:
                 st.caption(n['date'])
 
 with tab3:
-    st.subheader("🚨 Unusual Movement Screener - All NEPSE Stocks")
-    st.write("Flags: Day change ≥4%, Volume ≥2x average, RSI ≥70 / ≤30, or 3+ days same-direction trend.")
-    if st.button("🚀 Run Screener Now"):
-        flagged = []
-        progress = st.progress(0)
-        symbols = list(STOCKS.keys())
-        for i, sym in enumerate(symbols):
-            progress.progress((i + 1) / len(symbols))
-            sdf_raw = fetch_data(sym, "3mo")
-            if sdf_raw.empty: continue
-            sdf = add_indicators(sdf_raw)
-            if len(sdf) < 20: continue
-            closes = sdf['Close'].values
-            pchg = ((closes[-1] - closes[-2]) / closes[-2]) * 100
-            vol_ratio = float(sdf['Volume'].iloc[-1] / sdf['Avg_Volume_20'].iloc[-1]) if pd.notna(sdf['Avg_Volume_20'].iloc[-1]) and sdf['Avg_Volume_20'].iloc[-1] != 0 else 0
-            rsi_v = float(sdf['RSI'].iloc[-1]) if pd.notna(sdf['RSI'].iloc[-1]) else 50
-            up_streak = 0
-            for j in range(len(closes)-1, 0, -1):
-                if closes[j] > closes[j-1]: up_streak += 1
-                else: break
-            down_streak = 0
-            for j in range(len(closes)-1, 0, -1):
-                if closes[j] < closes[j-1]: down_streak += 1
-                else: break
-            reasons = []
-            if abs(pchg) >= 4: reasons.append(f"Big move {pchg:.1f}%")
-            if vol_ratio >= 2: reasons.append(f"Volume {vol_ratio:.1f}x average")
-            if rsi_v >= 70: reasons.append(f"RSI overbought {rsi_v:.0f}")
-            if rsi_v <= 30: reasons.append(f"RSI oversold {rsi_v:.0f}")
-            if up_streak >= 3: reasons.append(f"Up {up_streak} days in a row")
-            if down_streak >= 3: reasons.append(f"Down {down_streak} days in a row")
-            if reasons:
-                flagged.append({"Symbol": sym, "Price": round(float(closes[-1]),2), "Day %": round(pchg,2), "Volume x": round(vol_ratio,2), "RSI": round(rsi_v,1), "Reason": ", ".join(reasons)})
-        progress.empty()
-        if flagged:
-            fdf = pd.DataFrame(flagged)
-            st.dataframe(fdf, use_container_width=True)
-            for _, r in fdf.iterrows():
-                st.warning(f"**{r['Symbol']}** - {r['Reason']}")
+    st.subheader("🚨 Unusual Movement Screener - All NEPSE Stocks (Live Market)")
+    st.write("Based on Merolagani live market table. Flags large % change in current session.")
+    if st.button("🚀 Load Live Market & Screen"):
+        if live_df.empty:
+            st.error("Could not scrape live market. Try again later.")
         else:
-            st.success("No unusual movement detected in screened stocks.")
+            st.dataframe(live_df.head(60), use_container_width=True)
+            change_col = None
+            for c in live_df.columns:
+                if "% change" in c.lower() or "change" in c.lower():
+                    change_col = c
+                    break
+            if change_col:
+                try:
+                    vals = live_df[change_col].astype(str).str.replace("%", "").str.replace(",", "").astype(float)
+                    flagged = live_df[vals.abs() >= 3]
+                    if not flagged.empty:
+                        st.warning(f"🚩 {len(flagged)} stocks with |change| ≥ 3%")
+                        st.dataframe(flagged, use_container_width=True)
+                    else:
+                        st.success("No large moves in live market right now.")
+                except Exception:
+                    st.info("Could not parse change column numerically.")
 
 with tab4:
     st.subheader("🎲 Monte Carlo Simulation - Forecast")
     simulations = st.slider("Number of simulations", 1000, 10000, 5000, step=1000)
     days = st.slider("Forecast days", 7, 90, 30)
     use_news = st.checkbox("Adjust drift using latest news sentiment", value=True)
-    if st.button("▶️ Run 5000x Simulation"):
+    if st.button("▶️ Run Simulation"):
         sentiment_adj = 0
         if use_news:
             n_items = get_news(f"{selected_symbol} NEPSE")
@@ -435,7 +417,7 @@ with tab4:
         st.info(f"In {simulations} simulations, price ended higher in {prob_up:.1f}% cases. This is statistical, NOT a guarantee.")
 
 with tab5:
-    st.subheader("🤖 Quant Trader Screener")
+    st.subheader("🤖 Quant Trader Screener (Selected Stock)")
     score, signals, rating, rsi_v, vol_v, mom_v = quant_analysis(df)
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Quant Score (0-100)", score)
@@ -444,23 +426,8 @@ with tab5:
     c4.metric("Volatility %", f"{vol_v:.1f}")
     for s in signals: st.write(s)
     st.markdown("---")
-    st.subheader("🏆 Top Stocks by Quant Score")
-    if st.button("Run Quant Screener for All Stocks"):
-        rows = []
-        progress = st.progress(0)
-        symbols = list(STOCKS.keys())
-        for i, sym in enumerate(symbols):
-            progress.progress((i+1)/len(symbols))
-            sdf_raw = fetch_data(sym, "1y")
-            if sdf_raw.empty: continue
-            sdf = add_indicators(sdf_raw)
-            if len(sdf) < 50: continue
-            sc, sig, rat, rsi2, vol2, mom2 = quant_analysis(sdf)
-            rows.append({"Symbol": sym, "Price": round(float(sdf['Close'].iloc[-1]),2), "Score": sc, "Rating": rat, "RSI": round(rsi2,1), "30D Momentum %": round(mom2,1)})
-        progress.empty()
-        if rows:
-            qdf = pd.DataFrame(rows).sort_values("Score", ascending=False)
-            st.dataframe(qdf.head(20), use_container_width=True)
+    st.subheader("🏆 Quant Screener - All Stocks")
+    st.info("Full all-stock quant screening requires historical data per symbol. The app currently shows the selected stock's quant score above. Upload individual CSVs per stock for deeper screening.")
 
 with tab6:
     st.subheader("📝 My Notes & Trade Journal")
@@ -501,4 +468,4 @@ with tab6:
         csv_data = pd.DataFrame(flat).to_csv(index=False).encode('utf-8')
         st.download_button("⬇️ Download All Notes as CSV (Backup)", data=csv_data, file_name="nepse_my_notes.csv", mime="text/csv")
 
-st.caption("Disclaimer: For education and research only. NEPSE data via Yahoo (.NE) may be delayed. Monte Carlo and Quant scores are statistical tools, not investment advice.")
+st.caption("Disclaimer: For education and research only. NEPSE live data scraped from Merolagani may be delayed. Monte Carlo and Quant scores are statistical tools, not investment advice.")
