@@ -20,7 +20,6 @@ def check_password():
     except Exception:
         st.error("Secrets not set. Go to Streamlit > Settings > Secrets and add username/password.")
         st.stop()
-
     def password_entered():
         if st.session_state["username"] == correct_user and st.session_state["password"] == correct_pass:
             st.session_state["password_correct"] = True
@@ -28,7 +27,6 @@ def check_password():
             del st.session_state["username"]
         else:
             st.session_state["password_correct"] = False
-
     if "password_correct" not in st.session_state:
         st.subheader("🔒 NEPSE Trader Portal Login")
         st.text_input("Username", key="username")
@@ -47,70 +45,132 @@ def check_password():
 if not check_password():
     st.stop()
 
-# ---------- STOCK LIST ----------
+# ---------- STOCK LIST - UPPER FIRST ----------
 STOCKS = {
-    "NABIL": "Nabil Bank", "SCB": "Standard Chartered Bank Nepal", "NICA": "NIC Asia Bank",
-    "SANIMA": "Sanima Bank", "KBL": "Kumari Bank", "GBBL": "Global IME Bank", "NMB": "NMB Bank",
-    "EBL": "Everest Bank", "SBI": "Nepal SBI Bank", "PRVU": "Prabhu Bank", "CZBIL": "Citizens Bank",
-    "MLBL": "Machhapuchhre Bank", "NBL": "Nepal Bank", "ADBL": "Agricultural Development Bank",
-    "HIDCL": "Hydroelectricity Investment Co.", "NIFRA": "Nepal Infrastructure Bank",
-    "UPPER": "Upper Tamakoshi Hydropower", "CHCL": "Chilime Hydropower", "RADHI": "Radhi Bidyut",
+    "UPPER": "Upper Tamakoshi Hydropower", "NABIL": "Nabil Bank", "SCB": "Standard Chartered Bank Nepal",
+    "NICA": "NIC Asia Bank", "SANIMA": "Sanima Bank", "KBL": "Kumari Bank", "GBBL": "Global IME Bank",
+    "NMB": "NMB Bank", "EBL": "Everest Bank", "SBI": "Nepal SBI Bank", "PRVU": "Prabhu Bank",
+    "CZBIL": "Citizens Bank", "MLBL": "Machhapuchhre Bank", "NBL": "Nepal Bank",
+    "ADBL": "Agricultural Development Bank", "HIDCL": "Hydroelectricity Investment Co.",
+    "NIFRA": "Nepal Infrastructure Bank", "CHCL": "Chilime Hydropower", "RADHI": "Radhi Bidyut",
     "API": "API Power", "NHPC": "National Hydro Power", "AHPC": "Arun Valley Hydropower",
     "HPPL": "Himalayan Power Partner", "MEN": "Mountain Energy Nepal", "NTC": "Nepal Telecom",
     "HDL": "Himalayan Distillery", "UNL": "Unilever Nepal", "OHL": "Oriental Hotels",
     "LICN": "Life Insurance Corporation Nepal", "NLIC": "Nepal Life Insurance",
 }
 
-# ---------- DATA FETCH - NEW MODIFIED FUNCTION ----------
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_data(ticker_ns, period):
-    base = ticker_ns.replace(".NS", "").replace(".NE", "")
-    candidates = [f"{base}.NS", f"{base}.NE", base]
+# ---------- YAHOO SESSION FIX ----------
+@st.cache_resource(show_spinner=False)
+def get_yahoo_session():
+    s = curl_requests.Session(impersonate="chrome")
+    try:
+        s.get("https://fc.yahoo.com", timeout=15)
+    except Exception:
+        pass
+    return s
 
-    # Method 1: Direct Yahoo Chart API with browser impersonation
+def get_crumb(session):
+    try:
+        r = session.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=15)
+        if r.status_code == 200:
+            t = r.text.strip()
+            if t and len(t) < 100 and "Too Many" not in t:
+                return t
+    except Exception:
+        pass
+    return ""
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_data(base_symbol, period):
+    base = base_symbol.replace(".NS", "").replace(".NE", "")
+    candidates = [f"{base}.NE", f"{base}.NS", base]
+    try:
+        session = get_yahoo_session()
+    except Exception:
+        session = curl_requests.Session(impersonate="chrome")
+    crumb = get_crumb(session)
+    crumb_q = urllib.parse.quote(crumb, safe="") if crumb else ""
+
+    for cand in candidates:
+        for host in ["query2.finance.yahoo.com", "query1.finance.yahoo.com"]:
+            try:
+                url = f"https://{host}/v8/finance/chart/{cand}?range={period}&interval=1d&includePrePost=false"
+                if crumb_q:
+                    url += f"&crumb={crumb_q}"
+                r = session.get(url, timeout=20)
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                result_list = (data.get("chart") or {}).get("result") or [None]
+                result = result_list[0]
+                if not result:
+                    continue
+                ts = result.get("timestamp") or []
+                quotes = (result.get("indicators") or {}).get("quote") or [{}]
+                q = quotes[0]
+                if not ts or not q.get("close"):
+                    continue
+                df = pd.DataFrame({
+                    "Open": q.get("open", []),
+                    "High": q.get("high", []),
+                    "Low": q.get("low", []),
+                    "Close": q.get("close", []),
+                    "Volume": q.get("volume", []),
+                }, index=pd.to_datetime(ts, unit="s"))
+                for col in ["Open", "High", "Low", "Close", "Volume"]:
+                    df[col] = pd.to_numeric(df[col], errors="coerce")
+                df = df.dropna(subset=["Open", "High", "Low", "Close"])
+                df["Volume"] = df["Volume"].fillna(0)
+                if not df.empty and len(df) > 5:
+                    return df
+            except Exception:
+                continue
+
     for cand in candidates:
         try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{cand}?range={period}&interval=1d&includePrePost=false"
-            r = curl_requests.get(url, impersonate="chrome124", timeout=20)
-            if r.status_code != 200:
-                continue
-            data = r.json()
-            result = data.get("chart", {}).get("result", [None])[0]
-            if not result:
-                continue
-            ts = result.get("timestamp", [])
-            q = result["indicators"]["quote"][0]
-            df = pd.DataFrame({
-                "Open": q.get("open", []),
-                "High": q.get("high", []),
-                "Low": q.get("low", []),
-                "Close": q.get("close", []),
-                "Volume": q.get("volume", []),
-            }, index=pd.to_datetime(ts, unit="s"))
-            for col in ["Open", "High", "Low", "Close", "Volume"]:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-            df = df.dropna(subset=["Open", "High", "Low", "Close"])
-            df["Volume"] = df["Volume"].fillna(0)
-            if not df.empty:
-                return df
+            df = yf.Ticker(cand, session=session).history(period=period, auto_adjust=True, timeout=20)
+            if df is not None and not df.empty:
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = df.columns.get_level_values(0)
+                df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+                if len(df) > 5:
+                    return df
         except Exception:
             continue
 
-    # Method 2: yfinance fallback
-    try:
-        session = curl_requests.Session(impersonate="chrome124")
-        for cand in candidates:
-            try:
-                df = yf.Ticker(cand, session=session).history(period=period, auto_adjust=True)
-                if not df.empty:
-                    if isinstance(df.columns, pd.MultiIndex):
-                        df.columns = df.columns.get_level_values(0)
-                    return df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
-            except Exception:
-                continue
-    except Exception:
-        pass
+    for cand in candidates:
+        try:
+            df = yf.download(cand, period=period, progress=False, auto_adjust=True, threads=False)
+            if df is not None and not df.empty:
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = df.columns.get_level_values(0)
+                df = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+                if len(df) > 5:
+                    return df
+        except Exception:
+            continue
     return pd.DataFrame()
+
+def run_debug():
+    lines = []
+    session = curl_requests.Session(impersonate="chrome")
+    try:
+        r = session.get("https://fc.yahoo.com", timeout=15)
+        lines.append(f"fc.yahoo.com -> HTTP {r.status_code}")
+    except Exception as e:
+        lines.append(f"fc.yahoo.com ERROR {repr(e)[:200]}")
+    crumb = get_crumb(session)
+    lines.append(f"crumb -> {'OK len='+str(len(crumb)) if crumb else 'EMPTY'} value={crumb[:25]}")
+    for cand in ["UPPER.NE", "UPPER.NS", "NABIL.NE", "NABIL.NS"]:
+        try:
+            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{cand}?range=5d&interval=1d"
+            if crumb:
+                url += f"&crumb={urllib.parse.quote(crumb, safe='')}"
+            r = session.get(url, timeout=15)
+            lines.append(f"{cand} -> HTTP {r.status_code} len={len(r.text)} start={r.text[:150]}")
+        except Exception as e:
+            lines.append(f"{cand} ERROR {repr(e)[:200]}")
+    return lines
 
 # ---------- INDICATORS ----------
 def add_indicators(df):
@@ -150,24 +210,20 @@ def quant_analysis(df):
     last = df.iloc[-1]
     close = float(last['Close'])
     rsi = float(last['RSI']) if pd.notna(last['RSI']) else 50
-
     if float(last['EMA20']) > float(last['EMA50']):
         score += 15; signals.append("✅ EMA20 above EMA50 - Medium-term uptrend")
     else:
         score -= 15; signals.append("❌ EMA20 below EMA50 - Medium-term downtrend")
-
     if float(last['MACD']) > float(last['MACD_Signal']):
         score += 10; signals.append("✅ MACD above Signal - Bullish momentum")
     else:
         score -= 10; signals.append("❌ MACD below Signal - Bearish momentum")
-
     if 40 <= rsi <= 65:
         score += 5; signals.append(f"✅ RSI {rsi:.1f} - Healthy momentum zone")
     elif rsi > 70:
         score -= 10; signals.append(f"⚠️ RSI {rsi:.1f} - Overbought, high risk")
     elif rsi < 30:
         score += 5; signals.append(f"⚠️ RSI {rsi:.1f} - Oversold, possible bounce (high risk)")
-
     if len(df) >= 30:
         mom30 = (float(df['Close'].iloc[-1]) / float(df['Close'].iloc[-30]) - 1) * 100
         if mom30 > 5:
@@ -176,16 +232,13 @@ def quant_analysis(df):
             score -= 10; signals.append(f"❌ 30-day momentum {mom30:.1f}% negative")
     else:
         mom30 = 0
-
     vol = float(last['Volatility']) if pd.notna(last['Volatility']) else 0
     if 0 < vol < 25:
         score += 5; signals.append(f"✅ Volatility {vol:.1f}% - Relatively stable")
     elif vol > 40:
         score -= 10; signals.append(f"⚠️ Volatility {vol:.1f}% - Very high risk")
-
     if pd.notna(last['BB_Upper']) and close > float(last['BB_Upper']):
         score -= 5; signals.append("⚠️ Price above Upper Bollinger Band - Overextended")
-
     score = max(0, min(100, score))
     if score >= 75: rating = "Strong Positive (Quant)"
     elif score >= 60: rating = "Positive (Quant)"
@@ -236,7 +289,6 @@ st.sidebar.title("📈 NEPSE Stock Informer")
 symbol_input = st.sidebar.selectbox("Select NEPSE Stock", list(STOCKS.keys()))
 custom_symbol = st.sidebar.text_input("Or type your own symbol (e.g. UPPER)", "")
 selected_symbol = custom_symbol.upper().strip() if custom_symbol.strip() else symbol_input
-ticker_ns = selected_symbol + ".NS"
 company_name = STOCKS.get(selected_symbol, selected_symbol)
 period = st.sidebar.selectbox("Chart Period", ["1mo", "3mo", "6mo", "1y", "2y", "5y", "max"], index=3)
 
@@ -244,11 +296,20 @@ if st.sidebar.button("🔄 Refresh Live Data"):
     st.cache_data.clear()
     st.rerun()
 
-st.sidebar.info("Data fetches when you open/refresh. Choose 5y / max for long analysis.")
+debug_clicked = st.sidebar.button("🐞 Debug Connection Test")
+if debug_clicked:
+    st.warning("Running debug test for UPPER.NE / NABIL.NE ...")
+    for line in run_debug():
+        st.text(line)
 
-df_raw = fetch_data(ticker_ns, period)
+st.sidebar.info("Nepal Yahoo suffix is .NE. UPPER is default now.")
+
+df_raw = fetch_data(selected_symbol, period)
 if df_raw.empty:
-    st.error(f"No data found for {ticker_ns}. Try UPPER first, period 1y. Check symbol spelling.")
+    st.error(f"No data found for {selected_symbol}. Nepal suffix on Yahoo is .NE - code tries .NE first now.")
+    with st.expander("🐞 Auto Debug Results - SCREENSHOT THIS AND SEND ME", expanded=True):
+        for line in run_debug():
+            st.text(line)
     st.stop()
 
 df = add_indicators(df_raw)
@@ -257,9 +318,8 @@ prev_price = float(df['Close'].iloc[-2]) if len(df) > 1 else last_price
 day_change_pct = ((last_price - prev_price) / prev_price) * 100 if prev_price else 0
 
 st.title(f"🇳🇵 NEPSE Stock Informer - {selected_symbol}")
-st.write(f"{company_name} | Ticker: `{ticker_ns}` | Trend: **{simple_trend(df)}**")
+st.write(f"{company_name} | Ticker: `{selected_symbol}.NE` | Trend: **{simple_trend(df)}**")
 
-# ---------- TABS ----------
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 Live Dashboard", "📰 News & Sentiment", "🚨 Unusual Movement",
     "🎲 Monte Carlo 5000x30D", "🤖 Quant Screener", "📝 My Notes"
@@ -309,7 +369,7 @@ with tab3:
         symbols = list(STOCKS.keys())
         for i, sym in enumerate(symbols):
             progress.progress((i + 1) / len(symbols))
-            sdf_raw = fetch_data(sym + ".NS", "3mo")
+            sdf_raw = fetch_data(sym, "3mo")
             if sdf_raw.empty: continue
             sdf = add_indicators(sdf_raw)
             if len(sdf) < 20: continue
@@ -391,7 +451,7 @@ with tab5:
         symbols = list(STOCKS.keys())
         for i, sym in enumerate(symbols):
             progress.progress((i+1)/len(symbols))
-            sdf_raw = fetch_data(sym + ".NS", "1y")
+            sdf_raw = fetch_data(sym, "1y")
             if sdf_raw.empty: continue
             sdf = add_indicators(sdf_raw)
             if len(sdf) < 50: continue
@@ -441,4 +501,4 @@ with tab6:
         csv_data = pd.DataFrame(flat).to_csv(index=False).encode('utf-8')
         st.download_button("⬇️ Download All Notes as CSV (Backup)", data=csv_data, file_name="nepse_my_notes.csv", mime="text/csv")
 
-st.caption("Disclaimer: For education and research only. NEPSE data via Yahoo may be delayed. Monte Carlo and Quant scores are statistical tools, not investment advice.")
+st.caption("Disclaimer: For education and research only. NEPSE data via Yahoo (.NE) may be delayed. Monte Carlo and Quant scores are statistical tools, not investment advice.")
