@@ -7,3 +7,4 @@ requests
 beautifulsoup4
 lxml
 openpyxl
+git+https://github.com/basic-bgnr/NepseUnofficialApi.git
