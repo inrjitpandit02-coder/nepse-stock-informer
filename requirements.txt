@@ -1,7 +1,9 @@
 streamlit
-yfinance
 pandas
 numpy
 plotly
 feedparser
-curl_cffi
+requests
+beautifulsoup4
+lxml
+openpyxl
